@@ -28,6 +28,8 @@ warnings.filterwarnings('ignore')
 
 def main(args):
     device = args.device
+    ordinal_enabled = getattr(args, 'ordinal', False)
+    ordinal_loss_weight = getattr(args, 'ordinal_loss_weight', 0.1)
 
     ## Disable scientific numerical format
     np.set_printoptions(suppress=True)
@@ -47,6 +49,8 @@ def main(args):
     exp_name = args.exp_name
     if args.exp_name is None:
         exp_name = 'non_learnable_schedule' if args.non_learnable_schedule else 'learnable_schedule'
+        if ordinal_enabled:
+            exp_name = f'ordinal_cdf_{exp_name}'
     exp_name += '_y_only' if args.y_only else ''
     
     ## Load configs
@@ -115,10 +119,17 @@ def main(args):
     
     ## Set debug mode parameters
     if args.debug:  # fast eval for DEBUG mode
+        raw_config['train']['main']['steps'] = 2
         raw_config['train']['main']['check_val_every'] = 2
         raw_config['diffusion_params']['num_timesteps'] = 4
         raw_config['train']['main']['batch_size'] = 4096
         raw_config['sample']['batch_size'] = 10000
+
+    if ordinal_enabled and args.mode == 'train':
+        ordinal_col_idx_wrt_cat = info.get('ordinal_col_idx_wrt_cat', [])
+        raw_config['diffusion_params']['ordinal_col_idx_wrt_cat'] = ordinal_col_idx_wrt_cat
+        raw_config['diffusion_params']['ordinal_loss_weight'] = ordinal_loss_weight
+        print(f"Ordinal CDF loss is enabled on categorical columns {ordinal_col_idx_wrt_cat} with weight {ordinal_loss_weight}")
 
     ## Load training data
     batch_size = raw_config['train']['main']['batch_size']
@@ -290,6 +301,8 @@ if __name__ == '__main__':
 
     parser.add_argument('--dataname', type=str, default='adult', help='Name of dataset.')
     parser.add_argument('--gpu', type=int, default=0, help='GPU index.')
+    parser.add_argument('--ordinal', action='store_true', help='Enable ordinal-aware categorical CDF loss for columns declared in data info')
+    parser.add_argument('--ordinal_loss_weight', type=float, default=0.1, help='Weight for the ordinal-aware categorical CDF loss')
 
     args = parser.parse_args()
 

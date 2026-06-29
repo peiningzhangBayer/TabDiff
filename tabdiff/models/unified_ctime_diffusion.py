@@ -30,6 +30,8 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
             noise_dist_params={},
             noise_schedule_params={},
             sampler_params={},
+            ordinal_col_idx_wrt_cat=None,
+            ordinal_loss_weight=0.1,
             device=torch.device('cpu'),
             **kwargs
         ):
@@ -67,6 +69,11 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         self.edm_params = edm_params
         self.noise_dist_params = noise_dist_params
         self.sampler_params = sampler_params
+        self.ordinal_col_idx_wrt_cat = [
+            int(i) for i in (ordinal_col_idx_wrt_cat or [])
+            if int(i) >= 0
+        ]
+        self.ordinal_loss_weight = ordinal_loss_weight
         if self.num_numerical_features == 0:
             self.sampler_params['stochastic_sampler'] = False
             self.sampler_params['second_order_correction'] = False
@@ -148,6 +155,8 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         if x_cat.shape[1] > 0:
             logits = self._subs_parameterization(model_out_cat, x_cat_t)    # log normalized probabilities, with the entry mask category being set to -inf
             d_loss = self._absorbed_closs(logits, x_cat, sigma_cat, dsigma_cat)
+            if self.ordinal_col_idx_wrt_cat and self.ordinal_loss_weight > 0:
+                d_loss = d_loss + self.ordinal_loss_weight * self._ordinal_cdf_loss(logits, x_cat, x_cat_t)
             
         return d_loss.mean(), c_loss.mean()
 
@@ -336,6 +345,29 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         
         loss = elbo_weight * log_p_theta
         return loss
+
+    def _ordinal_cdf_loss(self, logits, x0, xt):
+        losses = []
+        num_cat = x0.shape[1]
+        for j in self.ordinal_col_idx_wrt_cat:
+            if j >= num_cat:
+                continue
+            K = int(self.num_classes[j])
+            masked = xt[:, j] == self.mask_index[j]
+            if not masked.any():
+                continue
+
+            col_probs = logits[:, j, :K].exp()
+            y = x0[:, j].long()
+            ranks = torch.arange(K, device=x0.device)[None, :]
+            cdf_pred = col_probs.cumsum(dim=-1)
+            cdf_true = (ranks >= y[:, None]).to(cdf_pred.dtype)
+            loss = ((cdf_pred - cdf_true) ** 2).mean(dim=-1)
+            losses.append(loss[masked])
+
+        if not losses:
+            return torch.zeros((), device=x0.device, dtype=logits.dtype)
+        return torch.cat(losses).mean()
     
     def _sample_masked_prior(self, *batch_dims):
         return self.mask_index[None,:] * torch.ones(    

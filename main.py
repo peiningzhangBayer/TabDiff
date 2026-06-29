@@ -18,6 +18,8 @@ if __name__ == '__main__':
     # Configs for tabdiff
     parser.add_argument('--y_only', action='store_true', help='Train guidance model that only model the target column')
     parser.add_argument('--non_learnable_schedule', action='store_true', help='disable learnable noise schedule')
+    parser.add_argument('--ordinal', action='store_true', help='Enable ordinal-aware categorical CDF loss for columns declared in data info')
+    parser.add_argument('--ordinal_loss_weight', type=float, default=0.1, help='Weight for the ordinal-aware categorical CDF loss')
     
     # Configs for testing tabdiff
     parser.add_argument('--num_samples_to_generate', type=int, default=None, help='Number of samples to be generated while testing')
