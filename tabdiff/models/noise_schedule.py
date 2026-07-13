@@ -131,9 +131,37 @@ class LogLinearNoise_PerColumn(nn.Module):
     self.num_categories = num_categories
     self.k_offset = k_offset
     self.k_raw = nn.Parameter(torch.tensor([k_init] * self.num_categories, dtype=torch.float32))
+    # Non-persistent buffers preserve compatibility with checkpoints created
+    # before fixed per-column schedules were supported.
+    self.register_buffer(
+      '_fixed_k_mask',
+      torch.zeros(self.num_categories, dtype=torch.bool),
+      persistent=False,
+    )
+    self.register_buffer(
+      '_fixed_k_values',
+      torch.ones(self.num_categories, dtype=torch.float32),
+      persistent=False,
+    )
+
+  def set_fixed_k(self, columns, value=1.0):
+    if not columns:
+      return
+    columns = torch.as_tensor(columns, device=self._fixed_k_mask.device, dtype=torch.long)
+    if torch.any(columns < 0) or torch.any(columns >= self.num_categories):
+      raise ValueError('Fixed categorical schedule column index is out of range')
+    if value <= 0:
+      raise ValueError('Fixed categorical schedule k must be positive')
+    self._fixed_k_mask[columns] = True
+    self._fixed_k_values[columns] = float(value)
 
   def k(self):
-    return torch.nn.functional.softplus(self.k_raw) + self.k_offset
+    learned_k = torch.nn.functional.softplus(self.k_raw) + self.k_offset
+    return torch.where(
+      self._fixed_k_mask,
+      self._fixed_k_values.to(dtype=learned_k.dtype),
+      learned_k,
+    )
 
   def rate_noise(self, t, noise_fn=None):
     """

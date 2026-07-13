@@ -495,7 +495,9 @@ def process_data(name):
             import pdb; pdb.set_trace()
         train_df.loc[train_df[col] == '?', col] = np.nan
     for col in cat_columns:
-        train_df.loc[train_df[col] == '?', col] = 'nan'
+        mask = train_df[col] == '?'
+        if mask.any():
+            train_df.loc[mask, col] = 'nan'
     for col in num_columns:
         if (test_df[col] == ' ?').sum() > 0:
             print(col)
@@ -505,11 +507,15 @@ def process_data(name):
             import pdb; pdb.set_trace()
         test_df.loc[test_df[col] == '?', col] = np.nan
     for col in cat_columns:
-        test_df.loc[test_df[col] == '?', col] = 'nan'
+        mask = test_df[col] == '?'
+        if mask.any():
+            test_df.loc[mask, col] = 'nan'
     for col in num_columns:
         val_df.loc[val_df[col] == '?', col] = np.nan
     for col in cat_columns:
-        val_df.loc[val_df[col] == '?', col] = 'nan'
+        mask = val_df[col] == '?'
+        if mask.any():
+            val_df.loc[mask, col] = 'nan'
     
     if train_df.isna().any().any():
         print("Training data contains nan in the numerical cols")
@@ -638,9 +644,11 @@ if __name__ == "__main__":
                 'shoppers_dcr',
                 'beijing_dcr',
                 'news_dcr', 
-                'diabetes_dcr'
+                'diabetes_dcr',
+                'sim_1',
+                'sim_2',
+                'sim_3'
             ]:    
             process_data(name)
 
         
-

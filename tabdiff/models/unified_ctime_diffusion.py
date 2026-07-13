@@ -31,7 +31,18 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
             noise_schedule_params={},
             sampler_params={},
             ordinal_col_idx_wrt_cat=None,
+            ordinal_cdf_only=False,
+            ordinal_loss_type='cdf',
             ordinal_loss_weight=0.1,
+            ordinal_soft_label_tau=1.0,
+            ordinal_rank_loss_weight=0.1,
+            ordinal_uniform_noise=False,
+            ordinal_rank_noise=False,
+            ordinal_gaussian_noise=False,
+            ordinal_gaussian_tau=0.25,
+            ordinal_rank_noise_weight=1.0,
+            ordinal_rank_kernel_scale=1.0,
+            cat_sampling_method='mdlm',
             device=torch.device('cpu'),
             **kwargs
         ):
@@ -73,7 +84,22 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
             int(i) for i in (ordinal_col_idx_wrt_cat or [])
             if int(i) >= 0
         ]
+        self.ordinal_cdf_only = ordinal_cdf_only
+        if ordinal_loss_type not in ['cdf', 'emd', 'soft_ce', 'expected_rank', 'soft_ce_rank']:
+            raise ValueError(f"Unknown ordinal loss type: {ordinal_loss_type}")
+        self.ordinal_loss_type = ordinal_loss_type
         self.ordinal_loss_weight = ordinal_loss_weight
+        self.ordinal_soft_label_tau = ordinal_soft_label_tau
+        self.ordinal_rank_loss_weight = ordinal_rank_loss_weight
+        self.ordinal_uniform_noise = bool(ordinal_uniform_noise)
+        self.ordinal_rank_noise = bool(ordinal_rank_noise)
+        self.ordinal_gaussian_noise = bool(ordinal_gaussian_noise)
+        self.ordinal_gaussian_tau = max(float(ordinal_gaussian_tau), 1e-6)
+        self.ordinal_rank_noise_weight = ordinal_rank_noise_weight
+        self.ordinal_rank_kernel_scale = max(float(ordinal_rank_kernel_scale), 1e-8)
+        if cat_sampling_method not in ['mdlm', 'dfm']:
+            raise ValueError(f"Unknown categorical sampling method: {cat_sampling_method}")
+        self.cat_sampling_method = cat_sampling_method
         if self.num_numerical_features == 0:
             self.sampler_params['stochastic_sampler'] = False
             self.sampler_params['second_order_correction'] = False
@@ -98,6 +124,12 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
             self.cat_schedule = LogLinearNoise_PerColumn(num_categories = len(num_classes), **noise_schedule_params)
         else:
             raise NotImplementedError(f"The noise schedule--{self.cat_scheduler}-- is not implemented for discrete data at CTIME ")
+
+        # Uniform ordinal V1 intentionally uses the simple linear information
+        # path alpha(t) ~= 1-t. Hard categorical corruption cannot propagate a
+        # useful gradient into k_raw, so make that fixed schedule explicit.
+        if self.ordinal_uniform_noise and hasattr(self.cat_schedule, 'set_fixed_k'):
+            self.cat_schedule.set_fixed_k(self._ordinal_uniform_noise_cols(), value=1.0)
 
     def mixed_loss(self, x):
         b = x.shape[0]
@@ -136,10 +168,23 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         # Discrete forward diff
         x_cat_t = x_cat
         x_cat_t_soft = x_cat # in the case where x_cat is empty, x_cat_t_soft will have the same shape as x_cat
+        rank_noise_cols = self._ordinal_rank_noise_cols()
+        uniform_noise_cols = self._ordinal_uniform_noise_cols()
+        gaussian_noise_cols = self._ordinal_gaussian_noise_cols()
+        free_noise_cols = sorted(set(rank_noise_cols + uniform_noise_cols + gaussian_noise_cols))
         if x_cat.shape[1] > 0:
             is_learnable = self.cat_scheduler == 'log_linear_per_column'
             strategy = 'soft'if is_learnable else 'hard'
             x_cat_t, x_cat_t_soft = self.q_xt(x_cat, move_chance, strategy=strategy)
+            if rank_noise_cols:
+                x_cat_t = self._ordinal_rank_corrupt(x_cat, x_cat_t, sigma_cat, rank_noise_cols)
+                x_cat_t_soft = self._replace_soft_columns_with_one_hot(x_cat_t_soft, x_cat_t, rank_noise_cols)
+            if uniform_noise_cols:
+                x_cat_t = self._ordinal_uniform_corrupt(x_cat, x_cat_t, sigma_cat, uniform_noise_cols)
+                x_cat_t_soft = self._replace_soft_columns_with_one_hot(x_cat_t_soft, x_cat_t, uniform_noise_cols)
+            if gaussian_noise_cols:
+                x_cat_t = self._ordinal_gaussian_corrupt(x_cat, x_cat_t, sigma_cat, gaussian_noise_cols)
+                x_cat_t_soft = self._replace_soft_columns_with_one_hot(x_cat_t_soft, x_cat_t, gaussian_noise_cols)
 
         # Predict orignal data (distribution)
         model_out_num, model_out_cat = self._denoise_fn(   
@@ -153,10 +198,24 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         if x_num.shape[1] > 0:
             c_loss = self._edm_loss(model_out_num, x_num, sigma_num)
         if x_cat.shape[1] > 0:
-            logits = self._subs_parameterization(model_out_cat, x_cat_t)    # log normalized probabilities, with the entry mask category being set to -inf
+            logits = self._subs_parameterization(model_out_cat, x_cat_t, free_col_idx=free_noise_cols)    # log normalized probabilities, with the entry mask category being set to -inf
             d_loss = self._absorbed_closs(logits, x_cat, sigma_cat, dsigma_cat)
-            if self.ordinal_col_idx_wrt_cat and self.ordinal_loss_weight > 0:
-                d_loss = d_loss + self.ordinal_loss_weight * self._ordinal_cdf_loss(logits, x_cat, x_cat_t)
+            if rank_noise_cols or uniform_noise_cols or gaussian_noise_cols:
+                d_loss = d_loss.clone()
+                d_loss[:, free_noise_cols] = 0
+                if rank_noise_cols:
+                    d_loss = d_loss + self.ordinal_rank_noise_weight * self._ordinal_clean_ce_loss(logits, x_cat, rank_noise_cols)
+                if uniform_noise_cols:
+                    d_loss = d_loss + self._ordinal_clean_ce_loss(logits, x_cat, uniform_noise_cols)
+                if gaussian_noise_cols:
+                    d_loss = d_loss + self._ordinal_clean_ce_loss(logits, x_cat, gaussian_noise_cols)
+            elif self.ordinal_col_idx_wrt_cat and self.ordinal_loss_weight > 0:
+                if self.ordinal_cdf_only:
+                    ordinal_idx = [j for j in self.ordinal_col_idx_wrt_cat if j < d_loss.shape[1]]
+                    if ordinal_idx:
+                        d_loss = d_loss.clone()
+                        d_loss[:, ordinal_idx] = 0
+                d_loss = d_loss + self.ordinal_loss_weight * self._ordinal_loss(logits, x_cat, x_cat_t)
             
         return d_loss.mean(), c_loss.mean()
 
@@ -178,22 +237,7 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         sigma_cat_next = torch.zeros_like(sigma_cat_cur)
         sigma_cat_next[1:] = sigma_cat_cur[0:-1]
         
-        # Prepare sigma_hat for stochastic sampling mode
-        if self.sampler_params['stochastic_sampler']:
-            gamma = min(S_churn / self.num_timesteps, np.sqrt(2) - 1) * (S_min <= sigma_num_cur) * (sigma_num_cur <= S_max)
-            sigma_num_hat = sigma_num_cur + gamma * sigma_num_cur
-            t_hat = self.num_schedule.inverse_to_t(sigma_num_hat)
-            t_hat = torch.min(t_hat, dim=-1, keepdim=True).values    # take the samllest t_hat induced by sigma_num
-            zero_gamma = (gamma==0).any()
-            t_hat[zero_gamma] = t[zero_gamma]
-            out_of_bound = (t_hat > 1).squeeze()
-            sigma_num_hat[out_of_bound] = sigma_num_cur[out_of_bound]
-            t_hat[out_of_bound] = t[out_of_bound]
-            sigma_cat_hat = self.cat_schedule.total_noise(t_hat)
-        else:
-            t_hat = t
-            sigma_num_hat = sigma_num_cur
-            sigma_cat_hat = sigma_cat_cur
+        sigma_num_hat, sigma_cat_hat, t_hat = self._prepare_sigma_hat(t, sigma_num_cur, sigma_cat_cur)
                 
         # Sample priors for the continuous dimensions
         z_norm = torch.randn((b, self.num_numerical_features), device=device) * sigma_num_cur[-1] 
@@ -202,7 +246,7 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         has_cat = len(self.num_classes) > 0
         z_cat = torch.zeros((b, 0), device=device).float()      # the default values for categorical sample if the dataset has no categorical entry
         if has_cat:
-            z_cat = self._sample_masked_prior(
+            z_cat = self._sample_mixed_prior(
                 b,
                 len(self.num_classes),
             )
@@ -217,6 +261,8 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
                 sigma_cat_cur[i], sigma_cat_next[i], sigma_cat_hat[i],
             )
         
+        if has_cat and self.cat_sampling_method == 'dfm' and torch.any(z_cat >= self.mask_index):
+            z_cat = self._fill_remaining_masks(z_norm, z_cat)
         assert torch.all(z_cat < self.mask_index)
         sample = torch.cat([z_norm, z_cat], dim=1).cpu()
         return sample
@@ -243,6 +289,77 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         x_gen = torch.cat(all_samples, dim=0)[:num_samples]
 
         return x_gen
+
+    def _prepare_sigma_hat(self, t, sigma_num_cur, sigma_cat_cur):
+        sigma_num_hat = sigma_num_cur
+        t_hat = t
+        cat_noise_multiplier = 1.0
+
+        # Prepare sigma_hat for stochastic sampling mode.
+        if self.sampler_params['stochastic_sampler']:
+            gamma = min(S_churn / self.num_timesteps, np.sqrt(2) - 1) * (S_min <= sigma_num_cur) * (sigma_num_cur <= S_max)
+            sigma_num_hat = sigma_num_cur + gamma * sigma_num_cur
+            t_hat = self.num_schedule.inverse_to_t(sigma_num_hat)
+            t_hat = torch.min(t_hat, dim=-1, keepdim=True).values    # take the samllest t_hat induced by sigma_num
+            zero_gamma = (gamma==0).any()
+            t_hat[zero_gamma] = t[zero_gamma]
+            out_of_bound = (t_hat > 1).squeeze()
+            sigma_num_hat[out_of_bound] = sigma_num_cur[out_of_bound]
+            t_hat[out_of_bound] = t[out_of_bound]
+
+        if self.sampler_params.get('noise_injection', False):
+            multiplier = float(self.sampler_params.get('noise_injection_sigma_multiplier', 1.0))
+            cat_noise_multiplier = multiplier
+            if multiplier > 1.0 and sigma_num_cur.shape[-1] > 0:
+                injected_sigma = sigma_num_cur * multiplier
+                sigma_num_hat = torch.maximum(sigma_num_hat, injected_sigma)
+                t_hat = self.num_schedule.inverse_to_t(sigma_num_hat)
+                t_hat = torch.min(t_hat, dim=-1, keepdim=True).values
+                out_of_bound = (t_hat > 1).squeeze()
+                sigma_num_hat[out_of_bound] = sigma_num_cur[out_of_bound]
+                t_hat[out_of_bound] = t[out_of_bound]
+
+        sigma_cat_hat = self.cat_schedule.total_noise(t_hat)
+        if cat_noise_multiplier > 1.0 and (self.ordinal_rank_noise or self.ordinal_uniform_noise or self.ordinal_gaussian_noise):
+            injected_sigma_cat = sigma_cat_cur * cat_noise_multiplier
+            t_cat_hat = self._cat_inverse_to_t(injected_sigma_cat).to(t_hat.device)
+            t_cat_hat = torch.clamp(t_cat_hat, min=0.0, max=1.0)
+            sigma_cat_hat = torch.maximum(sigma_cat_hat, self.cat_schedule.total_noise(t_cat_hat))
+            t_hat = torch.maximum(t_hat, t_cat_hat)
+        ordinal_rank_sampling_multiplier = float(
+            self.sampler_params.get('ordinal_rank_sampling_noise_multiplier', 1.0)
+        )
+        ordinal_rank_churn_multiplier = float(
+            self.sampler_params.get('ordinal_rank_sampling_churn_multiplier', 1.0)
+        )
+        ordinal_rank_churn_mode = self.sampler_params.get('ordinal_rank_sampling_churn_mode', 'time')
+        if (
+            self.ordinal_rank_noise
+            and ordinal_rank_sampling_multiplier > 0
+            and ordinal_rank_churn_multiplier > 0
+            and ordinal_rank_churn_mode == 'time'
+        ):
+            gamma = min(S_churn / self.num_timesteps, np.sqrt(2) - 1) * ordinal_rank_churn_multiplier
+            t_cat_hat = torch.clamp(t + gamma * (1 - t), max=1.0)
+            sigma_cat_hat = torch.maximum(sigma_cat_hat, self.cat_schedule.total_noise(t_cat_hat))
+            t_hat = torch.maximum(t_hat, t_cat_hat)
+        return sigma_num_hat, sigma_cat_hat, t_hat
+
+    def _cat_inverse_to_t(self, sigma_cat):
+        eps_max = getattr(self.cat_schedule, 'eps_max', 1e-3)
+        eps_min = getattr(self.cat_schedule, 'eps_min', 1e-5)
+        denom = 1 - eps_max - eps_min
+        noisy_prob = 1 - torch.exp(-sigma_cat)
+        base = ((noisy_prob - eps_min) / denom).clamp(0.0, 1.0)
+
+        if hasattr(self.cat_schedule, 'k'):
+            k = self.cat_schedule.k().to(device=sigma_cat.device, dtype=sigma_cat.dtype)
+            t_per_col = base.pow(1 / k)
+            if t_per_col.ndim == 1:
+                return t_per_col.max().reshape(1, 1)
+            return t_per_col.max(dim=-1, keepdim=True).values
+
+        return torch.zeros_like(sigma_cat[..., :1])
     
     def q_xt(self, x, move_chance, strategy='hard'):
         """Computes the noisy sample xt.
@@ -278,7 +395,7 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
             return xt, xt_soft
     
     
-    def _subs_parameterization(self, unormalized_prob, xt):
+    def _subs_parameterization(self, unormalized_prob, xt, free_col_idx=None):
         # log prob at the mask index = - infinity
         unormalized_prob = self.pad(unormalized_prob, self.neg_infinity)
         
@@ -291,7 +408,13 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         # For the logits of the unmasked tokens, set all values
         # to -infinity except for the indices corresponding to
         # the unmasked tokens.
-        unmasked_indices = (xt != self.mask_index)    # (bs, K)
+        free_col_idx = free_col_idx or []
+        if free_col_idx:
+            free_cols = torch.zeros(xt.shape[1], dtype=torch.bool, device=xt.device)
+            free_cols[torch.tensor(free_col_idx, device=xt.device, dtype=torch.long)] = True
+            unmasked_indices = (xt != self.mask_index) & (~free_cols[None, :])
+        else:
+            unmasked_indices = (xt != self.mask_index)    # (bs, K)
         logits[unmasked_indices] = self.neg_infinity 
         logits[unmasked_indices, xt[unmasked_indices]] = 0
         return logits
@@ -368,10 +491,304 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         if not losses:
             return torch.zeros((), device=x0.device, dtype=logits.dtype)
         return torch.cat(losses).mean()
+
+    def _ordinal_loss(self, logits, x0, xt):
+        if self.ordinal_loss_type in ['cdf', 'emd']:
+            return self._ordinal_cdf_loss(logits, x0, xt)
+        if self.ordinal_loss_type == 'soft_ce':
+            return self._ordinal_soft_ce_loss(logits, x0, xt)
+        if self.ordinal_loss_type == 'expected_rank':
+            return self._ordinal_expected_rank_loss(logits, x0, xt)
+        if self.ordinal_loss_type == 'soft_ce_rank':
+            return (
+                self._ordinal_soft_ce_loss(logits, x0, xt)
+                + self.ordinal_rank_loss_weight * self._ordinal_expected_rank_loss(logits, x0, xt)
+            )
+        raise ValueError(f"Unknown ordinal loss type: {self.ordinal_loss_type}")
+
+    def _ordinal_soft_ce_loss(self, logits, x0, xt):
+        losses = []
+        num_cat = x0.shape[1]
+        tau = max(float(self.ordinal_soft_label_tau), 1e-6)
+        for j in self.ordinal_col_idx_wrt_cat:
+            if j >= num_cat:
+                continue
+            K = int(self.num_classes[j])
+            masked = xt[:, j] == self.mask_index[j]
+            if not masked.any():
+                continue
+
+            y = x0[:, j].long()
+            ranks = torch.arange(K, device=x0.device, dtype=logits.dtype)[None, :]
+            target = torch.exp(-torch.abs(ranks - y[:, None].to(logits.dtype)) / tau)
+            target = target / target.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            col_log_probs = logits[:, j, :K]
+            loss = -(target * col_log_probs).sum(dim=-1)
+            losses.append(loss[masked])
+
+        if not losses:
+            return torch.zeros((), device=x0.device, dtype=logits.dtype)
+        return torch.cat(losses).mean()
+
+    def _ordinal_expected_rank_loss(self, logits, x0, xt):
+        losses = []
+        num_cat = x0.shape[1]
+        for j in self.ordinal_col_idx_wrt_cat:
+            if j >= num_cat:
+                continue
+            K = int(self.num_classes[j])
+            masked = xt[:, j] == self.mask_index[j]
+            if not masked.any():
+                continue
+
+            probs = logits[:, j, :K].exp()
+            ranks = torch.arange(K, device=x0.device, dtype=logits.dtype)
+            pred_rank = (probs * ranks[None, :]).sum(dim=-1)
+            true_rank = x0[:, j].to(logits.dtype)
+            loss = ((pred_rank - true_rank) / max(K - 1, 1)) ** 2
+            losses.append(loss[masked])
+
+        if not losses:
+            return torch.zeros((), device=x0.device, dtype=logits.dtype)
+        return torch.cat(losses).mean()
+
+    def _ordinal_rank_noise_cols(self):
+        if not self.ordinal_rank_noise:
+            return []
+        return [
+            j for j in self.ordinal_col_idx_wrt_cat
+            if 0 <= j < len(self.num_classes)
+        ]
+
+    def _ordinal_uniform_noise_cols(self):
+        if not self.ordinal_uniform_noise:
+            return []
+        return [
+            j for j in self.ordinal_col_idx_wrt_cat
+            if 0 <= j < len(self.num_classes)
+        ]
+
+    def _ordinal_gaussian_noise_cols(self):
+        if not self.ordinal_gaussian_noise:
+            return []
+        return [
+            j for j in self.ordinal_col_idx_wrt_cat
+            if 0 <= j < len(self.num_classes)
+        ]
+
+    def _ordinal_rank_kernel_probs(self, K, center, sigma):
+        if K <= 1:
+            return torch.ones((center.shape[0], K), device=center.device, dtype=sigma.dtype)
+
+        levels = torch.arange(K, device=center.device, dtype=sigma.dtype)
+        ranks = levels / (K - 1)
+        center_rank = center.to(sigma.dtype) / (K - 1)
+        sigma = sigma.reshape(-1).to(sigma.dtype).clamp_min(1e-4)
+        logits = -((ranks[None, :] - center_rank[:, None]) ** 2) / (2 * sigma[:, None] ** 2)
+        return torch.softmax(logits, dim=-1)
+
+    def _cat_sigma_for_col(self, sigma_cat, j):
+        if sigma_cat.ndim == 0:
+            return sigma_cat.reshape(1)
+        if sigma_cat.ndim == 1:
+            if sigma_cat.numel() == len(self.num_classes):
+                return sigma_cat[j].reshape(1)
+            return sigma_cat.reshape(-1)
+        if sigma_cat.shape[1] == 1:
+            return sigma_cat[:, 0]
+        return sigma_cat[:, j]
+
+    def _ordinal_rank_corrupt(self, x0, xt, sigma_cat, cols):
+        xt = xt.clone()
+        for j in cols:
+            K = int(self.num_classes[j])
+            sigma_j = self._cat_sigma_for_col(sigma_cat, j) * self.ordinal_rank_kernel_scale
+            probs = self._ordinal_rank_kernel_probs(K, x0[:, j].long(), sigma_j)
+            xt[:, j] = self._sample_categorical(probs)
+        return xt
+
+    def _ordinal_uniform_probs(self, K, center, sigma):
+        sigma = sigma.reshape(-1).to(device=center.device, dtype=torch.float32)
+        if sigma.numel() == 1 and center.shape[0] > 1:
+            sigma = sigma.repeat(center.shape[0])
+        alpha = torch.exp(-sigma).clamp(0.0, 1.0)
+        probs = torch.full(
+            (center.shape[0], K),
+            1.0 / K,
+            device=center.device,
+            dtype=alpha.dtype,
+        )
+        probs = probs * (1 - alpha[:, None])
+        probs[torch.arange(center.shape[0], device=center.device), center.long()] += alpha
+        return probs
+
+    def _ordinal_uniform_corrupt(self, x0, xt, sigma_cat, cols):
+        xt = xt.clone()
+        for j in cols:
+            K = int(self.num_classes[j])
+            sigma_j = self._cat_sigma_for_col(sigma_cat, j)
+            probs = self._ordinal_uniform_probs(K, x0[:, j].long(), sigma_j)
+            xt[:, j] = self._sample_categorical(probs)
+        return xt
+
+    def _ordinal_gaussian_kernel_matrix(self, K, device, dtype):
+        if K <= 1:
+            return torch.ones((K, K), device=device, dtype=dtype)
+        levels = torch.arange(K, device=device, dtype=dtype)
+        ranks = levels / (K - 1)
+        tau = torch.tensor(self.ordinal_gaussian_tau, device=device, dtype=dtype)
+        logits = -((ranks[:, None] - ranks[None, :]) ** 2) / (2 * tau ** 2)
+        return torch.softmax(logits, dim=-1)
+
+    def _ordinal_gaussian_transition_rows(self, K, centers, rho):
+        device = centers.device
+        dtype = rho.dtype
+        gaussian = self._ordinal_gaussian_kernel_matrix(K, device, dtype)
+        rows = gaussian[centers.long()]
+        probs = rows * rho[:, None]
+        probs[torch.arange(centers.shape[0], device=device), centers.long()] += 1 - rho
+        return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+    def _ordinal_gaussian_entropy_from_rho(self, gaussian, rho):
+        K = gaussian.shape[0]
+        eye = torch.eye(K, device=gaussian.device, dtype=gaussian.dtype)
+        transition = (1 - rho[:, None, None]) * eye[None, :, :] + rho[:, None, None] * gaussian[None, :, :]
+        entropy = -(transition.clamp_min(1e-12) * transition.clamp_min(1e-12).log()).sum(dim=-1)
+        return entropy.mean(dim=-1) / math.log(K)
+
+    def _ordinal_gaussian_rho_from_eta(self, K, target_eta, device, dtype):
+        target_eta = target_eta.reshape(-1).to(device=device, dtype=dtype).clamp(0.0, 1.0)
+        if K <= 1:
+            return torch.zeros_like(target_eta)
+
+        gaussian = self._ordinal_gaussian_kernel_matrix(K, device, dtype)
+        max_eta = self._ordinal_gaussian_entropy_from_rho(
+            gaussian,
+            torch.ones(1, device=device, dtype=dtype),
+        )[0]
+        clamped_eta = torch.minimum(target_eta, max_eta.expand_as(target_eta))
+        lo = torch.zeros_like(clamped_eta)
+        hi = torch.ones_like(clamped_eta)
+        for _ in range(24):
+            mid = (lo + hi) * 0.5
+            eta_mid = self._ordinal_gaussian_entropy_from_rho(gaussian, mid)
+            lo = torch.where(eta_mid < clamped_eta, mid, lo)
+            hi = torch.where(eta_mid >= clamped_eta, mid, hi)
+        rho = (lo + hi) * 0.5
+        return torch.where(target_eta >= max_eta, torch.ones_like(rho), rho)
+
+    def _ordinal_gaussian_probs(self, K, center, sigma):
+        sigma = sigma.reshape(-1).to(device=center.device, dtype=torch.float32)
+        if sigma.numel() == 1 and center.shape[0] > 1:
+            sigma = sigma.repeat(center.shape[0])
+        target_eta = -torch.expm1(-sigma)
+        rho = self._ordinal_gaussian_rho_from_eta(K, target_eta, center.device, sigma.dtype)
+        return self._ordinal_gaussian_transition_rows(K, center.long(), rho)
+
+    def _ordinal_gaussian_corrupt(self, x0, xt, sigma_cat, cols):
+        xt = xt.clone()
+        for j in cols:
+            K = int(self.num_classes[j])
+            sigma_j = self._cat_sigma_for_col(sigma_cat, j)
+            probs = self._ordinal_gaussian_probs(K, x0[:, j].long(), sigma_j)
+            xt[:, j] = self._sample_categorical(probs)
+        return xt
+
+    def _ordinal_uniform_incremental_corrupt(self, x, sigma_cat_cur, sigma_cat_hat, cols):
+        xt = x.clone()
+        for j in cols:
+            K = int(self.num_classes[j])
+            sigma_cur_j = self._cat_sigma_for_col(sigma_cat_cur, j).to(x.device)
+            sigma_hat_j = self._cat_sigma_for_col(sigma_cat_hat, j).to(x.device)
+            delta_sigma = (sigma_hat_j - sigma_cur_j).clamp_min(0)
+            probs = self._ordinal_uniform_probs(K, x[:, j].long(), delta_sigma)
+            xt[:, j] = self._sample_categorical(probs)
+        return xt
+
+    def _ordinal_gaussian_incremental_corrupt(self, x, sigma_cat_cur, sigma_cat_hat, cols):
+        xt = x.clone()
+        for j in cols:
+            K = int(self.num_classes[j])
+            sigma_cur_j = self._cat_sigma_for_col(sigma_cat_cur, j).to(x.device)
+            sigma_hat_j = self._cat_sigma_for_col(sigma_cat_hat, j).to(x.device)
+            eta_cur = -torch.expm1(-sigma_cur_j)
+            eta_hat = -torch.expm1(-sigma_hat_j)
+            delta_eta = (eta_hat - eta_cur).clamp_min(0)
+            delta_sigma = -torch.log1p(-delta_eta.clamp(max=1 - 1e-7))
+            probs = self._ordinal_gaussian_probs(K, x[:, j].long(), delta_sigma)
+            xt[:, j] = self._sample_categorical(probs)
+        return xt
+
+    def _ordinal_rank_incremental_corrupt(self, x, sigma_cat_cur, sigma_cat_hat, cols):
+        multiplier = float(self.sampler_params.get('ordinal_rank_sampling_noise_multiplier', 1.0))
+        if multiplier <= 0:
+            return x
+
+        churn_mode = self.sampler_params.get('ordinal_rank_sampling_churn_mode', 'time')
+        churn_multiplier = float(self.sampler_params.get('ordinal_rank_sampling_churn_multiplier', 1.0))
+        sigma_floor = float(self.sampler_params.get('ordinal_rank_sampling_sigma_floor', 0.0))
+        gamma = min(S_churn / self.num_timesteps, np.sqrt(2) - 1) * churn_multiplier
+
+        xt = x.clone()
+        for j in cols:
+            K = int(self.num_classes[j])
+            sigma_cur_j = self._cat_sigma_for_col(sigma_cat_cur, j).to(x.device)
+            if churn_mode == 'multiplicative':
+                sigma_cur_j = sigma_cur_j.clamp_min(sigma_floor)
+                sigma_hat_j = sigma_cur_j * (1 + gamma)
+            else:
+                sigma_hat_j = self._cat_sigma_for_col(sigma_cat_hat, j).to(x.device)
+            delta_sigma = (sigma_hat_j ** 2 - sigma_cur_j ** 2).clamp_min(0).sqrt()
+            delta_sigma = delta_sigma * multiplier * self.ordinal_rank_kernel_scale
+            probs = self._ordinal_rank_kernel_probs(K, x[:, j].long(), delta_sigma)
+            xt[:, j] = self._sample_categorical(probs)
+        return xt
+
+    def _replace_soft_columns_with_one_hot(self, x_cat_soft, x_cat_t, cols):
+        x_cat_soft = x_cat_soft.clone()
+        for j in cols:
+            slice_j = self.slices_for_classes_with_mask[j]
+            one_hot = F.one_hot(
+                x_cat_t[:, j].long(),
+                num_classes=int(self.num_classes[j]) + 1,
+            ).to(x_cat_soft.dtype)
+            x_cat_soft[:, slice_j] = one_hot
+        return x_cat_soft
+
+    def _ordinal_clean_ce_loss(self, logits, x0, cols):
+        losses = []
+        for j in cols:
+            K = int(self.num_classes[j])
+            col_log_probs = logits[:, j, :K]
+            losses.append(F.nll_loss(col_log_probs, x0[:, j].long(), reduction='none'))
+
+        if not losses:
+            return torch.zeros((), device=x0.device, dtype=logits.dtype)
+        return torch.cat(losses).mean()
+
+    def _ordinal_rank_ce_loss(self, logits, x0, cols):
+        return self._ordinal_clean_ce_loss(logits, x0, cols)
     
     def _sample_masked_prior(self, *batch_dims):
         return self.mask_index[None,:] * torch.ones(    
         * batch_dims, dtype=torch.int64, device=self.mask_index.device)
+
+    def _sample_mixed_prior(self, *batch_dims):
+        z_cat = self._sample_masked_prior(*batch_dims)
+        free_noise_cols = sorted(set(
+            self._ordinal_rank_noise_cols()
+            + self._ordinal_uniform_noise_cols()
+            + self._ordinal_gaussian_noise_cols()
+        ))
+        for j in free_noise_cols:
+            z_cat[:, j] = torch.randint(
+                low=0,
+                high=int(self.num_classes[j]),
+                size=(z_cat.shape[0],),
+                device=z_cat.device,
+                dtype=z_cat.dtype,
+            )
+        return z_cat
         
     def _mdlm_update(self, log_p_x0, x, alpha_t, alpha_s):
         """
@@ -407,6 +824,230 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         
         z_cat = copy_flag * x + (1 - copy_flag) * _x
         return copy_flag * x + (1 - copy_flag) * _x, q_xs
+
+    def _dfm_update(self, log_p_x0, x, alpha_t, alpha_s):
+        """
+        Discrete Flow Matching categorical update for the masked-source path.
+
+        With source x0=[MASK], target x1=data, and kappa=alpha=exp(-sigma),
+        equation (24) of Discrete Flow Matching gives
+            u = kappa_dot / (1-kappa) * (p_1|t - delta_x).
+        Integrating this frozen-denoiser velocity from alpha_t to alpha_s yields
+            p(x_s | x_t) = delta_x + ((alpha_s-alpha_t)/(1-alpha_t)) *
+                           (p_1|t - delta_x).
+        """
+        p_x0 = log_p_x0.exp()
+        alpha_t = alpha_t.unsqueeze(-1)
+        alpha_s = alpha_s.unsqueeze(-1)
+        jump_prob = (alpha_s - alpha_t) / (1 - alpha_t).clamp_min(1e-12)
+        jump_prob = jump_prob.clamp(min=0.0, max=1.0)
+
+        current = F.one_hot(x, num_classes=p_x0.shape[-1]).to(p_x0.dtype)
+        q_xs = current + jump_prob * (p_x0 - current)
+
+        dummy_mask = torch.tensor(
+            [[(1 if i <= mask_idx else 0) for i in range(max(self.mask_index + 1))]
+             for mask_idx in self.mask_index],
+            device=q_xs.device,
+            dtype=q_xs.dtype,
+        )
+        q_xs = q_xs * dummy_mask.unsqueeze(0)
+        q_xs = q_xs / q_xs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+        _x = self._sample_categorical(q_xs)
+        return _x, q_xs
+
+    def _ordinal_rank_reverse_update(self, log_p_x0, sigma_cat_next, cols):
+        x_next = torch.empty(
+            (log_p_x0.shape[0], len(cols)),
+            device=log_p_x0.device,
+            dtype=torch.long,
+        )
+        for out_idx, j in enumerate(cols):
+            K = int(self.num_classes[j])
+            p_x0 = log_p_x0[:, j, :K].exp()
+            levels = torch.arange(K, device=log_p_x0.device, dtype=log_p_x0.dtype)
+            if K <= 1:
+                transition = torch.ones((K, K), device=log_p_x0.device, dtype=log_p_x0.dtype)
+            else:
+                ranks = levels / (K - 1)
+                sigma_j = self._cat_sigma_for_col(sigma_cat_next, j)[0].to(log_p_x0.dtype)
+                sigma_j = (sigma_j * self.ordinal_rank_kernel_scale).clamp_min(1e-4)
+                transition_logits = -((ranks[:, None] - ranks[None, :]) ** 2) / (2 * sigma_j ** 2)
+                transition = torch.softmax(transition_logits, dim=-1)
+            probs = torch.matmul(p_x0, transition)
+            probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            x_next[:, out_idx] = self._sample_categorical(probs)
+        return x_next
+
+    def _ordinal_uniform_reverse_update_mdlm(self, log_p_x0, x_t, sigma_cat_t, sigma_cat_s, cols):
+        x_next = torch.empty(
+            (log_p_x0.shape[0], len(cols)),
+            device=log_p_x0.device,
+            dtype=torch.long,
+        )
+        for out_idx, j in enumerate(cols):
+            probs = self._ordinal_uniform_reverse_probs_mdlm(
+                log_p_x0,
+                x_t,
+                sigma_cat_t,
+                sigma_cat_s,
+                j,
+            )
+            x_next[:, out_idx] = self._sample_categorical(probs)
+        return x_next
+
+    def _ordinal_uniform_reverse_probs_mdlm(self, log_p_x0, x_t, sigma_cat_t, sigma_cat_s, j):
+        """Exact q(x_s | x_t) for T_sigma = exp(-sigma) I + (1-exp(-sigma)) U."""
+        K = int(self.num_classes[j])
+        b = log_p_x0.shape[0]
+        dtype = log_p_x0.dtype
+        device = log_p_x0.device
+        p_x0_given_xt = log_p_x0[:, j, :K].exp()
+
+        alpha_t = torch.exp(-self._cat_sigma_for_col(sigma_cat_t, j).to(dtype)).reshape(-1)
+        alpha_s = torch.exp(-self._cat_sigma_for_col(sigma_cat_s, j).to(dtype)).reshape(-1)
+        if alpha_t.numel() == 1:
+            alpha_t = alpha_t.repeat(b)
+        if alpha_s.numel() == 1:
+            alpha_s = alpha_s.repeat(b)
+        alpha_delta = (alpha_t / alpha_s.clamp_min(1e-12)).clamp(0.0, 1.0)
+
+        levels = torch.arange(K, device=device)
+        xt = x_t[:, j].long()[:, None]
+
+        # q(x_t | x_s)
+        q_t_given_s = (1 - alpha_delta[:, None]) / K
+        q_t_given_s = q_t_given_s + alpha_delta[:, None] * (levels[None, :] == xt).to(dtype)
+
+        # q(x_s | x_0)
+        same_level = levels[None, :, None] == levels[None, None, :]
+        q_s_given_x0 = (1 - alpha_s[:, None, None]) / K
+        q_s_given_x0 = q_s_given_x0 + alpha_s[:, None, None] * same_level.to(dtype)
+
+        # The denoiser predicts p(x_0 | x_t), not p(x_0). Bayes therefore
+        # requires division by q(x_t | x_0) before marginalizing x_0.
+        q_t_given_x0 = (1 - alpha_t[:, None]) / K
+        q_t_given_x0 = q_t_given_x0 + alpha_t[:, None] * (levels[None, :] == xt).to(dtype)
+        x0_weights = p_x0_given_xt / q_t_given_x0.clamp_min(1e-12)
+
+        probs = (
+            x0_weights[:, :, None]
+            * q_s_given_x0
+            * q_t_given_s[:, None, :]
+        ).sum(dim=1)
+        return probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+
+    def _ordinal_uniform_reverse_update_dfm(self, log_p_x0, x_t, sigma_cat_t, sigma_cat_s, cols):
+        x_next = torch.empty(
+            (log_p_x0.shape[0], len(cols)),
+            device=log_p_x0.device,
+            dtype=torch.long,
+        )
+        b = log_p_x0.shape[0]
+        for out_idx, j in enumerate(cols):
+            K = int(self.num_classes[j])
+            p_x0 = log_p_x0[:, j, :K].exp()
+            alpha_t = torch.exp(-self._cat_sigma_for_col(sigma_cat_t, j).to(log_p_x0.dtype)).reshape(-1)
+            alpha_s = torch.exp(-self._cat_sigma_for_col(sigma_cat_s, j).to(log_p_x0.dtype)).reshape(-1)
+            if alpha_t.numel() == 1:
+                alpha_t = alpha_t.repeat(b)
+            if alpha_s.numel() == 1:
+                alpha_s = alpha_s.repeat(b)
+
+            jump_prob = ((alpha_s - alpha_t) / (1 - alpha_t).clamp_min(1e-12)).clamp(0.0, 1.0)
+            current = F.one_hot(x_t[:, j].long(), num_classes=K).to(log_p_x0.dtype)
+            probs = current + jump_prob[:, None] * (p_x0 - current)
+            probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            x_next[:, out_idx] = self._sample_categorical(probs)
+        return x_next
+
+    def _ordinal_gaussian_reverse_update_mdlm(self, log_p_x0, x_t, sigma_cat_t, sigma_cat_s, cols):
+        x_next = torch.empty(
+            (log_p_x0.shape[0], len(cols)),
+            device=log_p_x0.device,
+            dtype=torch.long,
+        )
+        b = log_p_x0.shape[0]
+        for out_idx, j in enumerate(cols):
+            K = int(self.num_classes[j])
+            p_x0 = log_p_x0[:, j, :K].exp()
+            sigma_t = self._cat_sigma_for_col(sigma_cat_t, j).to(log_p_x0.device).reshape(-1)
+            sigma_s = self._cat_sigma_for_col(sigma_cat_s, j).to(log_p_x0.device).reshape(-1)
+            if sigma_t.numel() == 1:
+                sigma_t = sigma_t.repeat(b)
+            if sigma_s.numel() == 1:
+                sigma_s = sigma_s.repeat(b)
+
+            eta_t = -torch.expm1(-sigma_t.to(log_p_x0.dtype))
+            eta_s = -torch.expm1(-sigma_s.to(log_p_x0.dtype))
+            delta_eta = (eta_t - eta_s).clamp_min(0)
+            rho_s = self._ordinal_gaussian_rho_from_eta(K, eta_s, log_p_x0.device, log_p_x0.dtype)
+            rho_delta = self._ordinal_gaussian_rho_from_eta(K, delta_eta, log_p_x0.device, log_p_x0.dtype)
+
+            gaussian = self._ordinal_gaussian_kernel_matrix(K, log_p_x0.device, log_p_x0.dtype)
+            eye = torch.eye(K, device=log_p_x0.device, dtype=log_p_x0.dtype)
+            q_s_given_x0 = (1 - rho_s[:, None, None]) * eye[None, :, :] + rho_s[:, None, None] * gaussian[None, :, :]
+
+            levels = torch.arange(K, device=log_p_x0.device)
+            xt = x_t[:, j].long()[:, None]
+            gaussian_to_xt = gaussian[:, x_t[:, j].long()].T
+            q_t_given_s = rho_delta[:, None] * gaussian_to_xt
+            q_t_given_s = q_t_given_s + (1 - rho_delta[:, None]) * (levels[None, :] == xt).to(log_p_x0.dtype)
+
+            probs = (p_x0[:, :, None] * q_s_given_x0 * q_t_given_s[:, None, :]).sum(dim=1)
+            probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            x_next[:, out_idx] = self._sample_categorical(probs)
+        return x_next
+
+    def _ordinal_gaussian_reverse_update_dfm(self, log_p_x0, x_t, sigma_cat_t, sigma_cat_s, cols):
+        x_next = torch.empty(
+            (log_p_x0.shape[0], len(cols)),
+            device=log_p_x0.device,
+            dtype=torch.long,
+        )
+        b = log_p_x0.shape[0]
+        for out_idx, j in enumerate(cols):
+            K = int(self.num_classes[j])
+            p_x0 = log_p_x0[:, j, :K].exp()
+            sigma_t = self._cat_sigma_for_col(sigma_cat_t, j).to(log_p_x0.device).reshape(-1)
+            sigma_s = self._cat_sigma_for_col(sigma_cat_s, j).to(log_p_x0.device).reshape(-1)
+            if sigma_t.numel() == 1:
+                sigma_t = sigma_t.repeat(b)
+            if sigma_s.numel() == 1:
+                sigma_s = sigma_s.repeat(b)
+            eta_t = -torch.expm1(-sigma_t.to(log_p_x0.dtype))
+            eta_s = -torch.expm1(-sigma_s.to(log_p_x0.dtype))
+            jump_prob = ((eta_t - eta_s) / eta_t.clamp_min(1e-12)).clamp(0.0, 1.0)
+            current = F.one_hot(x_t[:, j].long(), num_classes=K).to(log_p_x0.dtype)
+            probs = current + jump_prob[:, None] * (p_x0 - current)
+            probs = probs / probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+            x_next[:, out_idx] = self._sample_categorical(probs)
+        return x_next
+
+    def _fill_remaining_masks(self, x_num, x_cat):
+        b = x_num.shape[0]
+        masked = x_cat >= self.mask_index
+        if not torch.any(masked):
+            return x_cat
+
+        t0 = torch.zeros(1, device=x_num.device, dtype=x_num.dtype)
+        sigma_num = self.num_schedule.total_noise(t0[:, None]).repeat(b, 1)
+        x_cat_oh = self.to_one_hot(x_cat).to(x_num.dtype)
+        _, raw_logits = self._denoise_fn(
+            x_num.float(),
+            x_cat_oh,
+            t0.repeat(b),
+            sigma=sigma_num,
+        )
+        free_noise_cols = sorted(set(
+            self._ordinal_rank_noise_cols()
+            + self._ordinal_uniform_noise_cols()
+            + self._ordinal_gaussian_noise_cols()
+        ))
+        logits = self._subs_parameterization(raw_logits, x_cat, free_col_idx=free_noise_cols)
+        repaired = self._sample_categorical(logits.exp())
+        return torch.where(masked, repaired, x_cat)
 
     def _sample_categorical(self, categorical_probs):
         gumbel_norm = (
@@ -449,6 +1090,33 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         # Get x_cat_hat
         move_chance = -torch.expm1(sigma_cat_cur - sigma_cat_hat)    # the incremental move change is 1 - alpha_t/alpha_s = 1 - exp(sigma_s - sigma_t)
         x_cat_hat, _ = self.q_xt(x_cat_cur, move_chance) if has_cat else (x_cat_cur, x_cat_cur)
+        rank_noise_cols = self._ordinal_rank_noise_cols()
+        uniform_noise_cols = self._ordinal_uniform_noise_cols()
+        gaussian_noise_cols = self._ordinal_gaussian_noise_cols()
+        free_noise_cols = sorted(set(rank_noise_cols + uniform_noise_cols + gaussian_noise_cols))
+        if rank_noise_cols or uniform_noise_cols or gaussian_noise_cols:
+            x_cat_hat = x_cat_hat.clone()
+            if rank_noise_cols:
+                x_cat_hat[:, rank_noise_cols] = self._ordinal_rank_incremental_corrupt(
+                    x_cat_cur,
+                    sigma_cat_cur,
+                    sigma_cat_hat,
+                    rank_noise_cols,
+                )[:, rank_noise_cols]
+            if uniform_noise_cols:
+                x_cat_hat[:, uniform_noise_cols] = self._ordinal_uniform_incremental_corrupt(
+                    x_cat_cur,
+                    sigma_cat_cur,
+                    sigma_cat_hat,
+                    uniform_noise_cols,
+                )[:, uniform_noise_cols]
+            if gaussian_noise_cols:
+                x_cat_hat[:, gaussian_noise_cols] = self._ordinal_gaussian_incremental_corrupt(
+                    x_cat_cur,
+                    sigma_cat_cur,
+                    sigma_cat_hat,
+                    gaussian_noise_cols,
+                )[:, gaussian_noise_cols]
 
         # Get predictions
         x_cat_hat_oh = self.to_one_hot(x_cat_hat).to(x_num_hat.dtype) if has_cat else x_cat_hat
@@ -494,10 +1162,36 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         x_cat_next = x_cat_cur
         q_xs = torch.zeros_like(x_cat_cur).float()
         if has_cat:
-            logits = self._subs_parameterization(raw_logits, x_cat_hat)
+            logits = self._subs_parameterization(raw_logits, x_cat_hat, free_col_idx=free_noise_cols)
             alpha_t = torch.exp(-sigma_cat_hat).unsqueeze(0).repeat(b,1)
             alpha_s = torch.exp(-sigma_cat_next).unsqueeze(0).repeat(b,1)
-            x_cat_next, q_xs = self._mdlm_update(logits, x_cat_hat, alpha_t, alpha_s)
+            if self.cat_sampling_method == 'dfm':
+                x_cat_next, q_xs = self._dfm_update(logits, x_cat_hat, alpha_t, alpha_s)
+            else:
+                x_cat_next, q_xs = self._mdlm_update(logits, x_cat_hat, alpha_t, alpha_s)
+            if rank_noise_cols:
+                x_cat_next = x_cat_next.clone()
+                x_cat_next[:, rank_noise_cols] = self._ordinal_rank_reverse_update(logits, sigma_cat_next, rank_noise_cols)
+            if uniform_noise_cols:
+                x_cat_next = x_cat_next.clone()
+                if self.cat_sampling_method == 'dfm':
+                    x_cat_next[:, uniform_noise_cols] = self._ordinal_uniform_reverse_update_dfm(
+                        logits, x_cat_hat, sigma_cat_hat, sigma_cat_next, uniform_noise_cols
+                    )
+                else:
+                    x_cat_next[:, uniform_noise_cols] = self._ordinal_uniform_reverse_update_mdlm(
+                        logits, x_cat_hat, sigma_cat_hat, sigma_cat_next, uniform_noise_cols
+                    )
+            if gaussian_noise_cols:
+                x_cat_next = x_cat_next.clone()
+                if self.cat_sampling_method == 'dfm':
+                    x_cat_next[:, gaussian_noise_cols] = self._ordinal_gaussian_reverse_update_dfm(
+                        logits, x_cat_hat, sigma_cat_hat, sigma_cat_next, gaussian_noise_cols
+                    )
+                else:
+                    x_cat_next[:, gaussian_noise_cols] = self._ordinal_gaussian_reverse_update_mdlm(
+                        logits, x_cat_hat, sigma_cat_hat, sigma_cat_next, gaussian_noise_cols
+                    )
         
         # Apply 2nd order correction.
         if self.sampler_params['second_order_correction']:
@@ -560,22 +1254,7 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         sigma_cat_next = torch.zeros_like(sigma_cat_cur)
         sigma_cat_next[1:] = sigma_cat_cur[0:-1]
         
-        # Prepare sigma_hat for stochastic sampling mode
-        if self.sampler_params['stochastic_sampler']:
-            gamma = min(S_churn / self.num_timesteps, np.sqrt(2) - 1) * (S_min <= sigma_num_cur) * (sigma_num_cur <= S_max)
-            sigma_num_hat = sigma_num_cur + gamma * sigma_num_cur
-            t_hat = self.num_schedule.inverse_to_t(sigma_num_hat)
-            t_hat = torch.min(t_hat, dim=-1, keepdim=True).values    # take the samllest t_hat induced by sigma_num
-            zero_gamma = (gamma==0).any()
-            t_hat[zero_gamma] = t[zero_gamma]
-            out_of_bound = (t_hat > 1).squeeze()
-            sigma_num_hat[out_of_bound] = sigma_num_cur[out_of_bound]
-            t_hat[out_of_bound] = t[out_of_bound]
-            sigma_cat_hat = self.cat_schedule.total_noise(t_hat)
-        else:
-            t_hat = t
-            sigma_num_hat = sigma_num_cur
-            sigma_cat_hat = sigma_cat_cur
+        sigma_num_hat, sigma_cat_hat, t_hat = self._prepare_sigma_hat(t, sigma_num_cur, sigma_cat_cur)
 
         # Sample priors for the continuous dimensions
         if impute_condition == "x_t":

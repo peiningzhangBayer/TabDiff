@@ -7,6 +7,9 @@ from eval.mle.mle import get_evaluator
 from eval.visualize_density import plot_density
 from sdmetrics.reports.single_table import QualityReport, DiagnosticReport
 from sdmetrics.single_table import LogisticDetection
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import roc_auc_score
+from sklearn.model_selection import train_test_split
 from sklearn.preprocessing import OneHotEncoder
 
 from tqdm import tqdm
@@ -151,6 +154,87 @@ class TabMetrics(object):
         out_extras = {}
         return out_metrics, out_extras
 
+    def evaluate_ordinal(self, syn_data):
+        info = deepcopy(self.info)
+        ordinal_col_idx = info.get('ordinal_col_idx', [])
+        if not ordinal_col_idx:
+            return {
+                "ordinal/CDFError": np.nan,
+                "ordinal/SpearmanCorrError": np.nan,
+                "ordinal/RiskCurveError": np.nan,
+                "ordinal/OrdinalC2ST": np.nan,
+            }, {}
+
+        real_data = pd.read_csv(self.real_data_path)
+        real_data.columns = range(len(real_data.columns))
+        syn_data.columns = range(len(syn_data.columns))
+
+        cdf_errors = []
+        spearman_errors = []
+        risk_curve_errors = []
+        detail_rows = []
+
+        real_encoded = self._encode_dataframe_for_rank(real_data, syn_data, ordinal_col_idx)
+        syn_encoded = self._encode_dataframe_for_rank(syn_data, real_data, ordinal_col_idx)
+        real_corr = real_encoded.corr(method='spearman')
+        syn_corr = syn_encoded.corr(method='spearman')
+
+        target_col_idx = info.get('target_col_idx', [])
+        target_col_idx = target_col_idx[0] if target_col_idx else None
+
+        for col_idx in ordinal_col_idx:
+            if col_idx not in real_data.columns or col_idx not in syn_data.columns:
+                continue
+
+            levels = self._ordered_levels(real_data[col_idx], syn_data[col_idx])
+            if len(levels) <= 1:
+                continue
+
+            cdf_error = self._cdf_error(real_data[col_idx], syn_data[col_idx], levels)
+            cdf_errors.append(cdf_error)
+
+            corr_cols = [idx for idx in real_encoded.columns if idx != col_idx]
+            real_corrs = real_corr.loc[col_idx, corr_cols].to_numpy(dtype=float)
+            syn_corrs = syn_corr.loc[col_idx, corr_cols].to_numpy(dtype=float)
+            valid = np.isfinite(real_corrs) & np.isfinite(syn_corrs)
+            spearman_error = np.mean(np.abs(real_corrs[valid] - syn_corrs[valid])) if valid.any() else np.nan
+            if np.isfinite(spearman_error):
+                spearman_errors.append(spearman_error)
+
+            risk_error = np.nan
+            if target_col_idx is not None and target_col_idx in real_data.columns and target_col_idx in syn_data.columns:
+                risk_error = self._risk_curve_error(
+                    real_data[col_idx],
+                    syn_data[col_idx],
+                    real_data[target_col_idx],
+                    syn_data[target_col_idx],
+                    levels,
+                )
+                if np.isfinite(risk_error):
+                    risk_curve_errors.append(risk_error)
+
+            detail_rows.append({
+                "column": self._column_name(col_idx),
+                "column_idx": col_idx,
+                "num_levels": len(levels),
+                "cdf_error": cdf_error,
+                "spearman_corr_error": spearman_error,
+                "risk_curve_error": risk_error,
+            })
+
+        ordinal_c2st = self._ordinal_c2st(real_data, syn_data, ordinal_col_idx, target_col_idx)
+
+        out_metrics = {
+            "ordinal/CDFError": float(np.mean(cdf_errors)) if cdf_errors else np.nan,
+            "ordinal/SpearmanCorrError": float(np.mean(spearman_errors)) if spearman_errors else np.nan,
+            "ordinal/RiskCurveError": float(np.mean(risk_curve_errors)) if risk_curve_errors else np.nan,
+            "ordinal/OrdinalC2ST": ordinal_c2st,
+        }
+        out_extras = {
+            "ordinal": pd.DataFrame(detail_rows),
+        }
+        return out_metrics, out_extras
+
     def evaluate_dcr(self, syn_data):
         info = deepcopy(self.info)
         real_data = pd.read_csv(self.real_data_path)
@@ -262,6 +346,221 @@ class TabMetrics(object):
         syn_data = deepcopy(real_data)
         syn_data[target_col_idx] = syn_target_col
         return syn_data
+
+    def _column_name(self, col_idx):
+        column_names = self.info.get('column_names')
+        if column_names and col_idx < len(column_names):
+            return column_names[col_idx]
+        return str(col_idx)
+
+    def _value_key(self, value):
+        if pd.isna(value):
+            return None
+        try:
+            float_value = float(value)
+            if np.isfinite(float_value):
+                if abs(float_value - round(float_value)) < 1e-9:
+                    return str(int(round(float_value)))
+                return f"{float_value:.12g}"
+        except (TypeError, ValueError):
+            pass
+        return str(value)
+
+    def _ordered_levels(self, real_series, syn_series=None):
+        values = []
+        for series in [real_series, syn_series]:
+            if series is None:
+                continue
+            values.extend([value for value in series.dropna().tolist()])
+
+        keyed_values = {}
+        for value in values:
+            key = self._value_key(value)
+            if key is not None:
+                keyed_values[key] = value
+
+        keys = list(keyed_values.keys())
+        if not keys:
+            return []
+
+        numeric_values = []
+        all_numeric = True
+        for key in keys:
+            try:
+                numeric_values.append(float(key))
+            except ValueError:
+                all_numeric = False
+                break
+        if all_numeric:
+            return [key for _, key in sorted(zip(numeric_values, keys), key=lambda item: item[0])]
+
+        known_orders = [
+            ['No', 'Down', 'Steady', 'Up'],
+            ['empty', 'Norm', '>200', '>300'],
+            ['empty', 'Norm', '>7', '>8'],
+        ]
+        for order in known_orders:
+            if set(keys).issubset(set(order)):
+                return [key for key in order if key in keys]
+
+        return sorted(keys)
+
+    def _encode_with_levels(self, series, levels):
+        level_to_code = {level: idx for idx, level in enumerate(levels)}
+        unknown_code = len(levels)
+        encoded = []
+        for value in series:
+            key = self._value_key(value)
+            if key is None:
+                encoded.append(np.nan)
+            else:
+                encoded.append(level_to_code.get(key, unknown_code))
+        return np.array(encoded, dtype=float)
+
+    def _encode_general_series(self, series, ref_series=None):
+        combined = series if ref_series is None else pd.concat([series, ref_series], axis=0)
+        numeric = pd.to_numeric(combined, errors='coerce')
+        if numeric.notna().sum() == combined.notna().sum():
+            return pd.to_numeric(series, errors='coerce').to_numpy(dtype=float)
+
+        levels = self._ordered_levels(combined)
+        return self._encode_with_levels(series, levels)
+
+    def _encode_dataframe_for_rank(self, data, ref_data, ordinal_col_idx):
+        encoded_cols = {}
+        for col_idx in data.columns:
+            if col_idx in ordinal_col_idx:
+                levels = self._ordered_levels(data[col_idx], ref_data[col_idx])
+                encoded_cols[col_idx] = self._encode_with_levels(data[col_idx], levels)
+            else:
+                encoded_cols[col_idx] = self._encode_general_series(data[col_idx], ref_data[col_idx])
+        return pd.DataFrame(encoded_cols)
+
+    def _cdf_error(self, real_series, syn_series, levels):
+        real_codes = self._encode_with_levels(real_series, levels)
+        syn_codes = self._encode_with_levels(syn_series, levels)
+        bins = np.arange(len(levels) + 2) - 0.5
+        real_hist, _ = np.histogram(real_codes[np.isfinite(real_codes)], bins=bins)
+        syn_hist, _ = np.histogram(syn_codes[np.isfinite(syn_codes)], bins=bins)
+        real_probs = real_hist / max(real_hist.sum(), 1)
+        syn_probs = syn_hist / max(syn_hist.sum(), 1)
+        real_cdf = np.cumsum(real_probs)
+        syn_cdf = np.cumsum(syn_probs)
+        if len(real_cdf) > 1:
+            real_cdf = real_cdf[:-1]
+            syn_cdf = syn_cdf[:-1]
+        return float(np.mean(np.abs(real_cdf - syn_cdf)))
+
+    def _risk_curve_error(self, real_ord, syn_ord, real_target, syn_target, levels):
+        real_codes = self._encode_with_levels(real_ord, levels)
+        syn_codes = self._encode_with_levels(syn_ord, levels)
+        real_y = self._encode_general_series(real_target, syn_target)
+        syn_y = self._encode_general_series(syn_target, real_target)
+
+        real_global = np.nanmean(real_y)
+        syn_global = np.nanmean(syn_y)
+        real_curve = []
+        syn_curve = []
+        weights = []
+
+        for code in range(len(levels)):
+            real_mask = real_codes == code
+            syn_mask = syn_codes == code
+            if not real_mask.any():
+                continue
+            real_curve.append(np.nanmean(real_y[real_mask]))
+            syn_curve.append(np.nanmean(syn_y[syn_mask]) if syn_mask.any() else syn_global)
+            weights.append(real_mask.mean())
+
+        if len(real_curve) == 0:
+            return np.nan
+
+        real_curve = np.array(real_curve, dtype=float)
+        syn_curve = np.array(syn_curve, dtype=float)
+        weights = np.array(weights, dtype=float)
+        weights = weights / weights.sum()
+
+        target_range = np.nanmax(real_y) - np.nanmin(real_y)
+        if not np.isfinite(target_range) or target_range == 0:
+            target_range = 1.0
+        curve_error = np.sum(weights * np.abs(real_curve - syn_curve)) / target_range
+
+        if len(real_curve) <= 1:
+            return float(curve_error)
+
+        real_delta = np.diff(real_curve)
+        syn_delta = np.diff(syn_curve)
+        valid = np.abs(real_delta) > 1e-12
+        if not valid.any():
+            return float(curve_error)
+
+        direction_error = np.mean(np.sign(real_delta[valid]) != np.sign(syn_delta[valid]))
+        return float(0.5 * curve_error + 0.5 * direction_error)
+
+    def _ordinal_c2st(self, real_data, syn_data, ordinal_col_idx, target_col_idx):
+        features = []
+        syn_features = []
+
+        for col_idx in ordinal_col_idx:
+            levels = self._ordered_levels(real_data[col_idx], syn_data[col_idx])
+            if len(levels) <= 1:
+                continue
+
+            real_codes = self._encode_with_levels(real_data[col_idx], levels)
+            syn_codes = self._encode_with_levels(syn_data[col_idx], levels)
+            denom = max(len(levels) - 1, 1)
+            features.append(real_codes / denom)
+            syn_features.append(syn_codes / denom)
+
+            real_cdf_lookup = []
+            for code in range(len(levels)):
+                real_cdf_lookup.append(np.mean(real_codes <= code))
+            real_cdf_lookup.append(1.0)
+            real_cdf_lookup = np.array(real_cdf_lookup, dtype=float)
+            features.append(real_cdf_lookup[np.clip(real_codes.astype(int), 0, len(levels))])
+            syn_features.append(real_cdf_lookup[np.clip(syn_codes.astype(int), 0, len(levels))])
+
+        if not features:
+            return np.nan
+
+        real_x = np.column_stack(features)
+        syn_x = np.column_stack(syn_features)
+
+        if target_col_idx is not None and target_col_idx in real_data.columns and target_col_idx in syn_data.columns:
+            real_y_value = self._encode_general_series(real_data[target_col_idx], syn_data[target_col_idx])
+            syn_y_value = self._encode_general_series(syn_data[target_col_idx], real_data[target_col_idx])
+            target_range = np.nanmax(real_y_value) - np.nanmin(real_y_value)
+            if not np.isfinite(target_range) or target_range == 0:
+                target_range = 1.0
+            real_y_value = ((real_y_value - np.nanmin(real_y_value)) / target_range)[:, None]
+            syn_y_value = ((syn_y_value - np.nanmin(syn_y_value)) / target_range)[:, None]
+            real_x = np.concatenate([real_x, real_y_value, real_x * real_y_value], axis=1)
+            syn_x = np.concatenate([syn_x, syn_y_value, syn_x * syn_y_value], axis=1)
+
+        n = min(len(real_x), len(syn_x), 20000)
+        rng = np.random.default_rng(0)
+        real_idx = rng.choice(len(real_x), size=n, replace=False)
+        syn_idx = rng.choice(len(syn_x), size=n, replace=False)
+
+        x = np.concatenate([real_x[real_idx], syn_x[syn_idx]], axis=0)
+        y = np.concatenate([np.zeros(n), np.ones(n)], axis=0)
+        x = np.nan_to_num(x, nan=0.0, posinf=0.0, neginf=0.0)
+
+        if np.unique(y).size < 2:
+            return 0.5
+
+        x_train, x_test, y_train, y_test = train_test_split(
+            x,
+            y,
+            test_size=0.3,
+            random_state=0,
+            stratify=y,
+        )
+        clf = LogisticRegression(max_iter=1000, solver='liblinear')
+        clf.fit(x_train, y_train)
+        score = clf.predict_proba(x_test)[:, 1]
+        auc = roc_auc_score(y_test, score)
+        return float(max(auc, 1 - auc))
         
 
 def reorder(real_data, syn_data, info):

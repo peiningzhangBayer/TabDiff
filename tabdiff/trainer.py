@@ -27,6 +27,7 @@ class Trainer:
             steps, batch_size, check_val_every,
             sample_batch_size, model_save_path, result_save_path,
             num_samples_to_generate=None,
+            check_val_every_step=None,
             lr_scheduler='reduce_lr_on_plateau',
             reduce_lr_patience=100, factor=0.9, 
             ema_decay=0.997,
@@ -69,19 +70,71 @@ class Trainer:
         self.metrics = metrics
         self.logger = logger
         self.check_val_every = check_val_every
+        self.check_val_every_step = check_val_every_step
+        if self.check_val_every_step is not None and self.check_val_every_step <= 0:
+            raise ValueError("check_val_every_step must be a positive integer when provided")
         
         self.device = device
         self.model_save_path = model_save_path
         self.result_save_path = result_save_path
         self.ckpt_path = ckpt_path
+        self.global_step = 0
         if self.ckpt_path is not None:
             state_dicts = torch.load(self.ckpt_path, map_location=self.device)
             self.diffusion._denoise_fn.load_state_dict(state_dicts['denoise_fn'])
             self.diffusion.num_schedule.load_state_dict(state_dicts['num_schedule'])
-            self.diffusion.cat_schedule.load_state_dict(state_dicts['cat_schedule'])   
+            self.diffusion.cat_schedule.load_state_dict(state_dicts['cat_schedule'])
+            self.ema_model.load_state_dict(state_dicts['denoise_fn'])
+            self.ema_num_schedule.load_state_dict(state_dicts['num_schedule'])
+            self.ema_cat_schedule.load_state_dict(state_dicts['cat_schedule'])
+            self.global_step = int(state_dicts.get('global_step', 0))
             print(f"Weights are loaded from {self.ckpt_path}")     
         
-        self.curr_epoch = int(os.path.basename(self.ckpt_path).split('_')[-1].split('.')[0]) if self.ckpt_path is not None else 0
+        self.curr_epoch = self._infer_start_epoch()
+        if self.global_step == 0 and self.curr_epoch > 0:
+            self.global_step = self.curr_epoch * len(self.train_iter)
+
+    def _infer_start_epoch(self):
+        if self.ckpt_path is None:
+            return 0
+        try:
+            state_dicts = torch.load(self.ckpt_path, map_location='cpu')
+            if isinstance(state_dicts, dict) and 'epoch' in state_dicts:
+                return int(state_dicts['epoch'])
+        except Exception:
+            pass
+        basename = os.path.basename(self.ckpt_path)
+        if '_epoch_' in basename:
+            return int(basename.split('_epoch_')[-1].split('.')[0])
+        return int(basename.split('_')[-1].split('.')[0])
+
+    def _checkpoint_state(self, epoch, global_step, ema=False):
+        denoise_fn = self.ema_model if ema else self.diffusion._denoise_fn
+        num_schedule = self.ema_num_schedule if ema else self.diffusion.num_schedule
+        cat_schedule = self.ema_cat_schedule if ema else self.diffusion.cat_schedule
+        return {
+            'denoise_fn': denoise_fn.state_dict(),
+            'num_schedule': num_schedule.state_dict(),
+            'cat_schedule': cat_schedule.state_dict(),
+            'epoch': int(epoch),
+            'global_step': int(global_step),
+        }
+
+    def _run_routine_eval(self, log_dict, epoch, global_step, total_loss, save_label, model_filename, ema_filename, message):
+        state_dicts = self._checkpoint_state(epoch, global_step, ema=False)
+        torch.save(state_dicts, os.path.join(self.model_save_path, model_filename))
+
+        print_with_bar(message)
+        out_metrics, _, _ = self.evaluate_generation(save_metric_details=True, plot_density=True, save_label=save_label)
+        log_dict.update(out_metrics)
+        print(f"Eval Resutls of the Non-EMA model:\n {out_metrics}")
+
+        torch.save(self._checkpoint_state(epoch, global_step, ema=True), os.path.join(self.model_save_path, ema_filename))
+        ema_out_metrics, _, _ = self.evaluate_generation(ema=True, save_metric_details=True, plot_density=True, save_label=save_label)
+        log_dict.update({
+            "ema": ema_out_metrics,
+        })
+        print(f"Eval Resutls of the EMA model:\n {ema_out_metrics}")
 
     def _anneal_lr(self, step):
         frac_done = step / self.steps
@@ -131,11 +184,16 @@ class Trainer:
         print_with_bar(f"Starting Trainin Loop, total number of epoch = {self.steps}")
         # Set up wandb's step metric
         self.logger.define_metric("epoch")
+        self.logger.define_metric("global_step")
         self.logger.define_metric("*", step_metric="epoch")
         
         start_epoch = self.curr_epoch
         if start_epoch > 0:
             print_with_bar(f"Resuming training from epoch {start_epoch}, with validation check every {self.check_val_every} epoches")
+        next_step_eval = None
+        if self.check_val_every_step is not None:
+            next_step_eval = ((self.global_step // self.check_val_every_step) + 1) * self.check_val_every_step
+            print_with_bar(f"Routine checkpoint/evaluation every {self.check_val_every_step} optimizer steps, next at step {next_step_eval}")
         for epoch in range (start_epoch, self.steps):
             self.curr_epoch = epoch+1
             # Set up pbar
@@ -157,6 +215,7 @@ class Trainer:
             curr_count = 0
             curr_lr = self.optimizer.param_groups[0]['lr']
             for batch in pbar:
+                self.global_step += 1
                 x = batch.float().to(self.device)
                 batch_dloss, batch_closs = self._run_step(x, closs_weight, dloss_weight)
                 curr_dloss += batch_dloss.item() * len(x)
@@ -181,6 +240,7 @@ class Trainer:
                     break
             loss_dict = {
                 "epoch": epoch + 1,
+                "global_step": self.global_step,
                 "lr": curr_lr,
                 "closs_weight": closs_weight,
                 "dloss_weight": dloss_weight,
@@ -217,6 +277,7 @@ class Trainer:
                 pass
             else:
                 raise NotImplementedError(f"LR scheduler with name '{self.lr_scheduler}' is not implemented")
+            log_dict["lr"] = self.optimizer.param_groups[0]['lr']
             
             # Update EMA models
             update_ema(self.ema_model.parameters(), self.diffusion._denoise_fn.parameters(), rate=self.ema_decay)
@@ -229,11 +290,7 @@ class Trainer:
                 to_remove = glob.glob(os.path.join(self.model_save_path, f"best_model_*"))
                 if to_remove:
                     os.remove(to_remove[0])
-                state_dicts = {
-                    'denoise_fn': self.diffusion._denoise_fn.state_dict(), 
-                    'num_schedule':self.diffusion.num_schedule.state_dict(), 
-                    'cat_schedule': self.diffusion.cat_schedule.state_dict(),
-                }
+                state_dicts = self._checkpoint_state(epoch + 1, self.global_step, ema=False)
                 torch.save(state_dicts, os.path.join(self.model_save_path, f'best_model_{np.round(total_loss,4)}_{epoch+1}.pt'))
                 patience = 0
             else:
@@ -256,34 +313,37 @@ class Trainer:
                 to_remove = glob.glob(os.path.join(self.model_save_path, f"best_ema_model_*"))
                 if to_remove:
                     os.remove(to_remove[0])
-                state_dicts = {
-                    'denoise_fn': self.ema_model.state_dict(), 
-                    'num_schedule':self.ema_num_schedule.state_dict(), 
-                    'cat_schedule': self.ema_cat_schedule.state_dict(),
-                }
+                state_dicts = self._checkpoint_state(epoch + 1, self.global_step, ema=True)
                 torch.save(state_dicts, os.path.join(self.model_save_path, f'best_ema_model_{np.round(ema_total_loss,4)}_{epoch+1}.pt'))
             
             # Evaluate Sample Quality
-            if (epoch+1) % self.check_val_every == 0:
-                state_dicts = {
-                    'denoise_fn': self.diffusion._denoise_fn.state_dict(), 
-                    'num_schedule':self.diffusion.num_schedule.state_dict(), 
-                    'cat_schedule': self.diffusion.cat_schedule.state_dict(),
-                }
-                torch.save(state_dicts, os.path.join(self.model_save_path, f'model_{epoch+1}.pt'))
-                
-                print_with_bar(f"Routine Generation Evaluation every {self.check_val_every}, currently at epoch #{epoch+1}, wiht total_loss={total_loss}.")
-                out_metrics, _, _ = self.evaluate_generation(save_metric_details=True, plot_density=True)
-                log_dict.update(out_metrics)
-                print(f"Eval Resutls of the Non-EMA model:\n {out_metrics}")
-
-                # Evaluate the EMA model
-                torch.save(self.ema_model.state_dict(), os.path.join(self.model_save_path, f'ema_model_{epoch+1}.pt'))
-                ema_out_metrics, _, _ = self.evaluate_generation(ema=True, save_metric_details=True, plot_density=True)
-                log_dict.update({
-                    "ema": ema_out_metrics,
-                })
-                print(f"Eval Resutls of the EMA model:\n {ema_out_metrics}")
+            if self.check_val_every_step is not None:
+                if self.global_step >= next_step_eval:
+                    due_step = next_step_eval
+                    while self.global_step >= next_step_eval:
+                        due_step = next_step_eval
+                        next_step_eval += self.check_val_every_step
+                    self._run_routine_eval(
+                        log_dict,
+                        epoch + 1,
+                        self.global_step,
+                        total_loss,
+                        save_label=f"step_{due_step}",
+                        model_filename=f"model_step_{due_step}_epoch_{epoch+1}.pt",
+                        ema_filename=f"ema_model_step_{due_step}_epoch_{epoch+1}.pt",
+                        message=f"Routine Generation Evaluation every {self.check_val_every_step} optimizer steps, currently at step #{self.global_step} epoch #{epoch+1}, wiht total_loss={total_loss}.",
+                    )
+            elif (epoch+1) % self.check_val_every == 0:
+                self._run_routine_eval(
+                    log_dict,
+                    epoch + 1,
+                    self.global_step,
+                    total_loss,
+                    save_label=str(epoch + 1),
+                    model_filename=f"model_{epoch+1}.pt",
+                    ema_filename=f"ema_model_{epoch+1}.pt",
+                    message=f"Routine Generation Evaluation every {self.check_val_every}, currently at epoch #{epoch+1}, wiht total_loss={total_loss}.",
+                )
             
             # Submit logs
             self.logger.log(log_dict)
@@ -297,54 +357,43 @@ class Trainer:
     def report_test(self, num_runs):
         save_dir = self.result_save_path
         
-        shape_ = []
-        trend_ = []
-        mle_ = []
-        c2st_ = []
+        rows = []
         for i in range(num_runs):
             print_with_bar(f"GENERAL Evaluation Run {i}")
             out_metrics, extras, syn_df = self.evaluate_generation()
             print(f"Results of Run {i} are: \n{out_metrics}")
-            shape_.append(out_metrics["density/Shape"])
-            trend_.append(out_metrics["density/Trend"])
-            mle_.append(out_metrics["mle"])
-            c2st_.append(out_metrics["c2st"])
+            rows.append(self._format_report_metrics(out_metrics))
             # Save samples for quality evaluation
             save_path = os.path.join(save_dir, "all_samples")
             if not os.path.exists(save_path):
                 os.makedirs(save_path)
             syn_df.to_csv(os.path.join(save_path, f"samples_{i}.csv"), index=False)
 
-        shape_ = np.array(shape_)
-        trend_ = np.array(trend_)
-        mle_ = np.array(mle_)
-        c2st_ = np.array(c2st_)
-        
-        shape_error = (1 - shape_)*100
-        trend_error = (1 - trend_)*100
-        c2st_percent = c2st_ * 100
-        
-        all_results = pd.DataFrame({
-            "shape": shape_error,
-            "trend": trend_error,
-            "mle": mle_,
-            "c2st": c2st_percent,
-        })
+        all_results = pd.DataFrame(rows)
         avg = all_results.mean(axis=0).round(3)
         std = all_results.std(axis=0).round(3)
         avg_std = pd.concat([avg, std], axis=1, ignore_index=True)
         avg_std.columns = ["avg", "std"]
-        avg_std.index = [
-            "shape", 
-            "trend", 
-            "mle", 
-            "c2st", 
-        ]
         
         # Savings
         all_results.to_csv(f"{save_dir}/all_results.csv", index=True)
         avg_std.to_csv(f"{save_dir}/avg_std.csv", index=True)
         print_with_bar(f"The AVG over {num_runs} runs are: \n{avg_std}")
+
+    def _format_report_metrics(self, out_metrics):
+        row = {}
+        for name, value in out_metrics.items():
+            if name == "density/Shape":
+                row["shape"] = (1 - value) * 100
+            elif name == "density/Trend":
+                row["trend"] = (1 - value) * 100
+            elif name == "density/Overall":
+                continue
+            elif name == "c2st":
+                row["c2st"] = value * 100
+            else:
+                row[name] = value
+        return row
         
     def report_test_dcr(self, num_runs):
         save_dir = self.result_save_path
@@ -398,7 +447,7 @@ class Trainer:
         self.logger.log(out_metrics)
         print(out_metrics)
 
-    def evaluate_generation(self, save_metric_details=False, plot_density=False, ema=False):
+    def evaluate_generation(self, save_metric_details=False, plot_density=False, ema=False, save_label=None):
         self.diffusion.eval()
         
         # Sample a synthetic table
@@ -406,7 +455,9 @@ class Trainer:
         syn_df = self.sample_synthetic(num_samples, ema=ema)
         
         # Save the sample
-        save_path = os.path.join(self.result_save_path, str(self.curr_epoch), "ema" if ema else "")
+        if save_label is None:
+            save_label = str(self.curr_epoch)
+        save_path = os.path.join(self.result_save_path, str(save_label), "ema" if ema else "")
         if not os.path.exists(save_path):
             os.makedirs(save_path)
         path = os.path.join(save_path, "samples.csv")
@@ -585,8 +636,11 @@ def split_num_cat_target(syn_data, info, num_inverse, int_inverse, cat_inverse):
     syn_num = syn_data[:, :n_num_feat]
     syn_cat = syn_data[:, n_num_feat:]
 
-    syn_num = num_inverse(syn_num).astype(np.float32)
-    syn_num = int_inverse(syn_num).astype(np.float32)
+    if n_num_feat > 0:
+        syn_num = num_inverse(syn_num).astype(np.float32)
+        syn_num = int_inverse(syn_num).astype(np.float32)
+    else:
+        syn_num = np.empty((syn_data.shape[0], 0), dtype=np.float32)
     syn_cat = cat_inverse(syn_cat)
 
 
