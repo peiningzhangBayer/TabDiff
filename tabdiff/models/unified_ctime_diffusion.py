@@ -171,6 +171,7 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         rank_noise_cols = self._ordinal_rank_noise_cols()
         uniform_noise_cols = self._ordinal_uniform_noise_cols()
         gaussian_noise_cols = self._ordinal_gaussian_noise_cols()
+        uniform_replace_mask = None
         free_noise_cols = sorted(set(rank_noise_cols + uniform_noise_cols + gaussian_noise_cols))
         if x_cat.shape[1] > 0:
             is_learnable = self.cat_scheduler == 'log_linear_per_column'
@@ -180,7 +181,13 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
                 x_cat_t = self._ordinal_rank_corrupt(x_cat, x_cat_t, sigma_cat, rank_noise_cols)
                 x_cat_t_soft = self._replace_soft_columns_with_one_hot(x_cat_t_soft, x_cat_t, rank_noise_cols)
             if uniform_noise_cols:
-                x_cat_t = self._ordinal_uniform_corrupt(x_cat, x_cat_t, sigma_cat, uniform_noise_cols)
+                x_cat_t, uniform_replace_mask = self._ordinal_uniform_corrupt(
+                    x_cat,
+                    x_cat_t,
+                    sigma_cat,
+                    uniform_noise_cols,
+                    return_replace_mask=True,
+                )
                 x_cat_t_soft = self._replace_soft_columns_with_one_hot(x_cat_t_soft, x_cat_t, uniform_noise_cols)
             if gaussian_noise_cols:
                 x_cat_t = self._ordinal_gaussian_corrupt(x_cat, x_cat_t, sigma_cat, gaussian_noise_cols)
@@ -204,11 +211,25 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
                 d_loss = d_loss.clone()
                 d_loss[:, free_noise_cols] = 0
                 if rank_noise_cols:
-                    d_loss = d_loss + self.ordinal_rank_noise_weight * self._ordinal_clean_ce_loss(logits, x_cat, rank_noise_cols)
+                    d_loss[:, rank_noise_cols] = (
+                        self.ordinal_rank_noise_weight
+                        * self._ordinal_clean_ce_loss_per_column(logits, x_cat, rank_noise_cols)
+                    )
                 if uniform_noise_cols:
-                    d_loss = d_loss + self._ordinal_clean_ce_loss(logits, x_cat, uniform_noise_cols)
+                    d_loss[:, uniform_noise_cols] = self._ordinal_uniform_weighted_ce_loss(
+                        logits,
+                        x_cat,
+                        sigma_cat,
+                        dsigma_cat,
+                        uniform_replace_mask,
+                        uniform_noise_cols,
+                    )
                 if gaussian_noise_cols:
-                    d_loss = d_loss + self._ordinal_clean_ce_loss(logits, x_cat, gaussian_noise_cols)
+                    d_loss[:, gaussian_noise_cols] = self._ordinal_clean_ce_loss_per_column(
+                        logits,
+                        x_cat,
+                        gaussian_noise_cols,
+                    )
             elif self.ordinal_col_idx_wrt_cat and self.ordinal_loss_weight > 0:
                 if self.ordinal_cdf_only:
                     ordinal_idx = [j for j in self.ordinal_col_idx_wrt_cat if j < d_loss.shape[1]]
@@ -622,13 +643,27 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
         probs[torch.arange(center.shape[0], device=center.device), center.long()] += alpha
         return probs
 
-    def _ordinal_uniform_corrupt(self, x0, xt, sigma_cat, cols):
+    def _ordinal_uniform_corrupt(
+        self,
+        x0,
+        xt,
+        sigma_cat,
+        cols,
+        return_replace_mask=False,
+    ):
         xt = xt.clone()
+        replace_mask = torch.zeros_like(x0, dtype=torch.bool)
         for j in cols:
             K = int(self.num_classes[j])
-            sigma_j = self._cat_sigma_for_col(sigma_cat, j)
-            probs = self._ordinal_uniform_probs(K, x0[:, j].long(), sigma_j)
-            xt[:, j] = self._sample_categorical(probs)
+            sigma_j = self._cat_sigma_for_col(sigma_cat, j).to(x0.device)
+            if sigma_j.numel() == 1 and x0.shape[0] > 1:
+                sigma_j = sigma_j.repeat(x0.shape[0])
+            replace_j = torch.rand(x0.shape[0], device=x0.device) < -torch.expm1(-sigma_j)
+            uniform_j = torch.randint(K, (x0.shape[0],), device=x0.device)
+            xt[:, j] = torch.where(replace_j, uniform_j, x0[:, j])
+            replace_mask[:, j] = replace_j
+        if return_replace_mask:
+            return xt, replace_mask
         return xt
 
     def _ordinal_gaussian_kernel_matrix(self, K, device, dtype):
@@ -755,7 +790,7 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
             x_cat_soft[:, slice_j] = one_hot
         return x_cat_soft
 
-    def _ordinal_clean_ce_loss(self, logits, x0, cols):
+    def _ordinal_clean_ce_loss_per_column(self, logits, x0, cols):
         losses = []
         for j in cols:
             K = int(self.num_classes[j])
@@ -763,8 +798,37 @@ class UnifiedCtimeDiffusion(torch.nn.Module):
             losses.append(F.nll_loss(col_log_probs, x0[:, j].long(), reduction='none'))
 
         if not losses:
+            return torch.zeros((x0.shape[0], 0), device=x0.device, dtype=logits.dtype)
+        return torch.stack(losses, dim=1)
+
+    def _ordinal_clean_ce_loss(self, logits, x0, cols):
+        losses = self._ordinal_clean_ce_loss_per_column(logits, x0, cols)
+        if losses.numel() == 0:
             return torch.zeros((), device=x0.device, dtype=logits.dtype)
-        return torch.cat(losses).mean()
+        return losses.mean()
+
+    def _ordinal_uniform_weighted_ce_loss(
+        self,
+        logits,
+        x0,
+        sigma_cat,
+        dsigma_cat,
+        replace_mask,
+        cols,
+    ):
+        ce = self._ordinal_clean_ce_loss_per_column(logits, x0, cols)
+        weights = []
+        for j in cols:
+            sigma_j = self._cat_sigma_for_col(sigma_cat, j).to(logits.device)
+            dsigma_j = self._cat_sigma_for_col(dsigma_cat, j).to(logits.device)
+            if sigma_j.numel() == 1 and x0.shape[0] > 1:
+                sigma_j = sigma_j.repeat(x0.shape[0])
+            if dsigma_j.numel() == 1 and x0.shape[0] > 1:
+                dsigma_j = dsigma_j.repeat(x0.shape[0])
+            weights.append(dsigma_j / torch.expm1(sigma_j).clamp_min(1e-12))
+        elbo_weight = torch.stack(weights, dim=1).to(ce.dtype)
+        replaced = replace_mask[:, cols].to(ce.dtype)
+        return replaced * elbo_weight * ce
 
     def _ordinal_rank_ce_loss(self, logits, x0, cols):
         return self._ordinal_clean_ce_loss(logits, x0, cols)

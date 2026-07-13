@@ -53,6 +53,40 @@ class OrdinalUniformDiffusionTest(unittest.TestCase):
 
         torch.testing.assert_close(q_s @ q_delta, q_t, atol=1e-12, rtol=1e-12)
 
+    def test_uniform_weighted_ce_only_counts_replacement_events(self):
+        diffusion = _make_uniform_diffusion(3)
+        probs = torch.tensor([
+            [[0.7, 0.2, 0.1]],
+            [[0.1, 0.3, 0.6]],
+        ])
+        logits = probs.log()
+        x0 = torch.tensor([[0], [2]])
+        sigma = torch.tensor([[0.5], [1.0]])
+        dsigma = torch.tensor([[2.0], [3.0]])
+        replaced = torch.tensor([[True], [False]])
+
+        actual = diffusion._ordinal_uniform_weighted_ce_loss(
+            logits,
+            x0,
+            sigma,
+            dsigma,
+            replaced,
+            [0],
+        )
+        expected = torch.tensor([
+            [-torch.log(torch.tensor(0.7)) * 2.0 / torch.expm1(torch.tensor(0.5))],
+            [0.0],
+        ])
+        torch.testing.assert_close(actual, expected)
+
+    def test_uniform_replacement_weight_has_finite_expected_density(self):
+        sigma = torch.tensor([0.1, 0.7, 2.0], dtype=torch.float64)
+        dsigma = torch.tensor([1.2, 2.3, 4.5], dtype=torch.float64)
+        replacement_probability = -torch.expm1(-sigma)
+
+        expected_weight = replacement_probability * dsigma / torch.expm1(sigma)
+        torch.testing.assert_close(expected_weight, dsigma * torch.exp(-sigma))
+
     def test_uniform_mdlm_reverse_matches_exact_bayes_posterior(self):
         torch.manual_seed(7)
         K = 7
