@@ -33,21 +33,25 @@ def main(args):
     ordinal_loss_type = getattr(args, 'ordinal_loss_type', 'cdf')
     ordinal_loss_weight = getattr(args, 'ordinal_loss_weight', 0.1)
     ordinal_uniform_noise = getattr(args, 'ordinal_uniform_noise', False)
+    ordinal_uniform_loss_type = getattr(args, 'ordinal_uniform_loss_type', 'replacement_weighted')
     ordinal_rank_noise = getattr(args, 'ordinal_rank_noise', False)
     ordinal_gaussian_noise = getattr(args, 'ordinal_gaussian_noise', False)
     ordinal_gaussian_tau = getattr(args, 'ordinal_gaussian_tau', 0.25)
+    ordinal_gaussian_v2_noise = getattr(args, 'ordinal_gaussian_v2_noise', False)
+    ordinal_gaussian_v2_tau = getattr(args, 'ordinal_gaussian_v2_tau', 1.0)
+    ordinal_gaussian_v2_kernel = getattr(args, 'ordinal_gaussian_v2_kernel', 'gaussian')
     ordinal_rank_noise_weight = getattr(args, 'ordinal_rank_noise_weight', 1.0)
     ordinal_rank_kernel_scale = getattr(args, 'ordinal_rank_kernel_scale', 1.0)
     ordinal_rank_sampling_noise_multiplier = getattr(args, 'ordinal_rank_sampling_noise_multiplier', 1.0)
     ordinal_rank_sampling_churn_multiplier = getattr(args, 'ordinal_rank_sampling_churn_multiplier', 1.0)
     ordinal_rank_sampling_churn_mode = getattr(args, 'ordinal_rank_sampling_churn_mode', 'time')
     ordinal_rank_sampling_sigma_floor = getattr(args, 'ordinal_rank_sampling_sigma_floor', 0.0)
-    ordinal_enabled = ordinal_enabled or ordinal_cdf_only or ordinal_rank_noise or ordinal_uniform_noise or ordinal_gaussian_noise
+    ordinal_enabled = ordinal_enabled or ordinal_cdf_only or ordinal_rank_noise or ordinal_uniform_noise or ordinal_gaussian_noise or ordinal_gaussian_v2_noise
     noise_injection = getattr(args, 'noise_injection', False)
     noise_injection_sigma_multiplier = getattr(args, 'noise_injection_sigma_multiplier', 1.0)
-    ordinal_noise_modes = [ordinal_uniform_noise, ordinal_rank_noise, ordinal_gaussian_noise]
+    ordinal_noise_modes = [ordinal_uniform_noise, ordinal_rank_noise, ordinal_gaussian_noise, ordinal_gaussian_v2_noise]
     if sum(bool(mode) for mode in ordinal_noise_modes) > 1:
-        raise ValueError("ordinal_uniform_noise, ordinal_rank_noise, and ordinal_gaussian_noise are mutually exclusive")
+        raise ValueError("Ordinal noise modes are mutually exclusive")
 
     ## Disable scientific numerical format
     np.set_printoptions(suppress=True)
@@ -69,6 +73,8 @@ def main(args):
         exp_name = 'non_learnable_schedule' if args.non_learnable_schedule else 'learnable_schedule'
         if ordinal_cdf_only:
             exp_name = f'ordinal_cdf_only_{exp_name}'
+        elif ordinal_gaussian_v2_noise:
+            exp_name = f'ordinal_gaussian_v2_noise_{exp_name}'
         elif ordinal_gaussian_noise:
             exp_name = f'ordinal_gaussian_noise_{exp_name}'
         elif ordinal_uniform_noise:
@@ -160,6 +166,11 @@ def main(args):
         raw_config['diffusion_params']['num_timesteps'] = 4
         raw_config['train']['main']['batch_size'] = 4096
         raw_config['sample']['batch_size'] = 10000
+    if getattr(args, 'num_timesteps', None) is not None:
+        if args.num_timesteps < 2:
+            raise ValueError("num_timesteps must be at least 2")
+        raw_config['diffusion_params']['num_timesteps'] = args.num_timesteps
+        print(f"Sampling uses {args.num_timesteps} discrete time steps")
     if args.check_val_every_step is not None:
         raw_config['train']['main']['check_val_every_step'] = args.check_val_every_step
         print(f"Routine checkpoint/evaluation will run every {args.check_val_every_step} optimizer steps")
@@ -179,15 +190,28 @@ def main(args):
         raw_config['diffusion_params']['ordinal_soft_label_tau'] = args.ordinal_soft_label_tau
         raw_config['diffusion_params']['ordinal_rank_loss_weight'] = args.ordinal_rank_loss_weight
         raw_config['diffusion_params']['ordinal_uniform_noise'] = ordinal_uniform_noise
+        raw_config['diffusion_params']['ordinal_uniform_loss_type'] = ordinal_uniform_loss_type
         raw_config['diffusion_params']['ordinal_rank_noise'] = ordinal_rank_noise
         raw_config['diffusion_params']['ordinal_gaussian_noise'] = ordinal_gaussian_noise
         raw_config['diffusion_params']['ordinal_gaussian_tau'] = ordinal_gaussian_tau
+        raw_config['diffusion_params']['ordinal_gaussian_v2_noise'] = ordinal_gaussian_v2_noise
+        raw_config['diffusion_params']['ordinal_gaussian_v2_tau'] = ordinal_gaussian_v2_tau
+        raw_config['diffusion_params']['ordinal_gaussian_v2_kernel'] = ordinal_gaussian_v2_kernel
         raw_config['diffusion_params']['ordinal_rank_noise_weight'] = ordinal_rank_noise_weight
         raw_config['diffusion_params']['ordinal_rank_kernel_scale'] = ordinal_rank_kernel_scale
-        if ordinal_gaussian_noise:
+        if ordinal_gaussian_v2_noise:
+            print(
+                f"Ordinal heat diffusion is enabled on categorical columns "
+                f"{ordinal_col_idx_wrt_cat} with kernel={ordinal_gaussian_v2_kernel}, "
+                f"scale={ordinal_gaussian_v2_tau} levels, and full CE"
+            )
+        elif ordinal_gaussian_noise:
             print(f"Ordinal Gaussian-neighbor diffusion is enabled on categorical columns {ordinal_col_idx_wrt_cat} with tau {ordinal_gaussian_tau}")
         elif ordinal_uniform_noise:
-            print(f"Ordinal uniform diffusion is enabled on categorical columns {ordinal_col_idx_wrt_cat}")
+            print(
+                f"Ordinal uniform diffusion is enabled on categorical columns {ordinal_col_idx_wrt_cat} "
+                f"with {ordinal_uniform_loss_type} loss"
+            )
         elif ordinal_rank_noise:
             print(f"Ordinal rank-noise diffusion is enabled on categorical columns {ordinal_col_idx_wrt_cat} with CE weight {ordinal_rank_noise_weight} and kernel scale {ordinal_rank_kernel_scale}")
         else:
@@ -203,7 +227,13 @@ def main(args):
     raw_config['diffusion_params']['sampler_params']['ordinal_rank_sampling_churn_mode'] = ordinal_rank_sampling_churn_mode
     raw_config['diffusion_params']['sampler_params']['ordinal_rank_sampling_sigma_floor'] = ordinal_rank_sampling_sigma_floor
     if noise_injection:
-        print(f"Sampling-time noise injection is enabled with sigma multiplier {noise_injection_sigma_multiplier}")
+        if args.cat_sampling_method == 'heat_dfm':
+            print(
+                f"Heat-time noise injection is enabled with step multiplier "
+                f"{noise_injection_sigma_multiplier}"
+            )
+        else:
+            print(f"Sampling-time noise injection is enabled with sigma multiplier {noise_injection_sigma_multiplier}")
     if ordinal_rank_noise and ordinal_rank_sampling_noise_multiplier != 1.0:
         print(f"Ordinal rank sampling noise multiplier is set to {ordinal_rank_sampling_noise_multiplier}")
     if ordinal_rank_noise and ordinal_rank_sampling_churn_multiplier != 1.0:
@@ -394,18 +424,23 @@ if __name__ == '__main__':
     parser.add_argument('--ordinal_soft_label_tau', type=float, default=1.0, help='Temperature for distance-aware ordinal soft labels')
     parser.add_argument('--ordinal_rank_loss_weight', type=float, default=0.1, help='Auxiliary expected-rank loss weight when using soft_ce_rank')
     parser.add_argument('--ordinal_uniform_noise', action='store_true', help='Use uniform categorical diffusion for ordinal columns instead of mask corruption')
+    parser.add_argument('--ordinal_uniform_loss_type', type=str, default='replacement_weighted', choices=['replacement_weighted', 'full_ce', 'noise_weighted_full_ce'], help='Training loss for ordinal columns using uniform diffusion')
     parser.add_argument('--ordinal_rank_noise', action='store_true', help='Use rank-distance categorical diffusion for ordinal columns instead of mask corruption')
     parser.add_argument('--ordinal_gaussian_noise', action='store_true', help='Use entropy-calibrated Gaussian-neighbor categorical diffusion for ordinal columns')
     parser.add_argument('--ordinal_gaussian_tau', type=float, default=0.25, help='Rank-space Gaussian kernel width for ordinal Gaussian-neighbor diffusion')
+    parser.add_argument('--ordinal_gaussian_v2_noise', action='store_true', help='Use entropy-calibrated Gaussian heat-kernel diffusion for ordinal columns')
+    parser.add_argument('--ordinal_gaussian_v2_tau', type=float, default=1.0, help='Gaussian V2 kernel width measured in ordinal levels')
+    parser.add_argument('--ordinal_gaussian_v2_kernel', type=str, default='gaussian', choices=['gaussian', 'nearest_neighbor', 'laplace'], help='Base jump kernel for ordinal heat diffusion')
     parser.add_argument('--ordinal_rank_noise_weight', type=float, default=1.0, help='Clean-label CE weight for ordinal rank-noise columns')
     parser.add_argument('--ordinal_rank_kernel_scale', type=float, default=1.0, help='Scale factor for ordinal rank-distance kernel sigma in training and sampling')
     parser.add_argument('--ordinal_rank_sampling_noise_multiplier', type=float, default=1.0, help='Multiplier for sampling-time incremental rank noise on ordinal rank-noise columns')
     parser.add_argument('--ordinal_rank_sampling_churn_multiplier', type=float, default=1.0, help='Multiplier for the sampling-time ordinal rank-noise sigma_hat churn')
     parser.add_argument('--ordinal_rank_sampling_churn_mode', type=str, default='time', choices=['time', 'multiplicative'], help='How to construct sampling-time ordinal rank-noise churn')
     parser.add_argument('--ordinal_rank_sampling_sigma_floor', type=float, default=0.0, help='Minimum sigma_cur used by multiplicative ordinal rank-noise churn')
-    parser.add_argument('--cat_sampling_method', type=str, default='mdlm', choices=['mdlm', 'dfm'], help='Categorical sampling update: original MDLM reverse update or discrete flow matching Euler update')
+    parser.add_argument('--cat_sampling_method', type=str, default='mdlm', choices=['mdlm', 'dfm', 'heat_dfm'], help='Categorical sampler: MDLM, endpoint-path DFM ablation, or heat-path DFM')
+    parser.add_argument('--num_timesteps', type=int, default=None, help='Override the number of sampling time steps')
     parser.add_argument('--noise_injection', action='store_true', help='Enable sampling-time Gaussian noise injection and categorical remasking')
-    parser.add_argument('--noise_injection_sigma_multiplier', type=float, default=1.0, help='Sampling-time sigma multiplier for noise injection, e.g. 1.3')
+    parser.add_argument('--noise_injection_sigma_multiplier', type=float, default=1.0, help='Noise-injection multiplier; heat_dfm applies it to the adjacent lambda step')
 
     args = parser.parse_args()
 
